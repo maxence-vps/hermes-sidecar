@@ -313,7 +313,7 @@ enum TurnOutcome {
 #[derive(Default)]
 struct OutcomeTracker {
     failed: bool,
-    /// The agent called the tool that creates cron jobs (`reminders::CRON_TOOL`).
+    /// The agent called a tool that manages cron jobs (`reminders::mentions_cron_tool`).
     used_cron_tool: bool,
 }
 
@@ -326,11 +326,7 @@ impl OutcomeTracker {
                 None
             }
             Some("tool.started") => {
-                if event_data(event)
-                    .and_then(|data| data.get("tool_name")?.as_str().map(str::to_owned))
-                    .as_deref()
-                    == Some(reminders::CRON_TOOL)
-                {
+                if event_data(event).is_some_and(|data| reminders::mentions_cron_tool(&data)) {
                     self.used_cron_tool = true;
                 }
                 None

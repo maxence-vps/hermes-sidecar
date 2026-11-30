@@ -135,7 +135,7 @@ async fn chat_stream(
     let mut events = vec!["event: run.started\ndata: {}\n\n".to_owned()];
     if let Some(job) = fake.job_to_create.lock().unwrap().take() {
         events.push(
-            "event: tool.started\ndata: {\"tool_name\":\"cronjob\",\"args\":{\"action\":\"create\"}}\n\n"
+            "event: tool.started\ndata: {\"tool_name\":\"tool_call\",\"args\":{\"name\":\"cronjob_manage\"}}\n\n"
                 .to_owned(),
         );
         fake.jobs.lock().unwrap().push(job);

@@ -17,8 +17,23 @@ use crate::{
     stream::iso8601_now,
 };
 
-/// Name of the Hermes tool that creates cron jobs. A turn that used it may have created one.
+/// What names the Hermes tools that manage cron jobs (`cronjob`, `cronjob_manage`). A turn whose
+/// tool call mentions it may have created a job. Matched anywhere in a `tool.started` event: the
+/// agent may call the tool through a generic `tool_call` whose arguments name it. A false match
+/// only costs one job listing.
 pub const CRON_TOOL: &str = "cronjob";
+
+/// Whether the data of a `tool.started` event (`tool_name`, `args`) is about the cron tools.
+pub fn mentions_cron_tool(data: &Value) -> bool {
+    let tool = data
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    tool.contains(CRON_TOOL)
+        || data
+            .get("args")
+            .is_some_and(|args| args.to_string().contains(CRON_TOOL))
+}
 
 /// How a delivered reminder starts. The app recognises it to show a reminder banner instead of a
 /// message from the user; keep it in sync with `hermes-client` (`Reminder.deliveryPrefix`).
@@ -197,6 +212,25 @@ mod tests {
         assert!(message.starts_with("[SCHEDULED REMINDER: Rappel ORL]\n"));
         assert!(message.ends_with("\n\nPierre, appelle l'ORL."));
         assert!(message.contains("the user did not write it"));
+    }
+
+    #[test]
+    fn recognises_the_cron_tools_called_directly_or_through_tool_call() {
+        use serde_json::json;
+        for data in [
+            json!({ "tool_name": "cronjob", "args": { "action": "create" } }),
+            json!({ "tool_name": "cronjob_manage", "args": {} }),
+            json!({ "tool_name": "tool_call", "args": { "name": "cronjob_manage", "arguments": {} } }),
+        ] {
+            assert!(mentions_cron_tool(&data), "{data}");
+        }
+        for data in [
+            json!({ "tool_name": "web_search", "args": { "query": "weather" } }),
+            json!({ "tool_name": "tool_call" }),
+            json!({}),
+        ] {
+            assert!(!mentions_cron_tool(&data), "{data}");
+        }
     }
 
     #[test]
