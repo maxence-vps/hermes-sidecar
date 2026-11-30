@@ -60,12 +60,7 @@ struct ProviderToken {
 impl ApnsSender {
     /// A sender for Apple's servers. `key_pem` is the content of the `.p8` file.
     pub fn new(config: &ApnsConfig, key_pem: &str) -> Result<Self, ApnsError> {
-        // Built-in roots, so the image needs no CA bundle.
-        let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .filter_map(|cert| reqwest::Certificate::from_der(cert).ok());
         let http = client_builder()
-            .tls_certs_only(roots)
             .https_only(true)
             .build()
             .map_err(ApnsError::Client)?;
@@ -170,10 +165,11 @@ impl ApnsSender {
     }
 }
 
-/// Settings shared by the real client and the test ones. Redirects are not followed: Apple never
-/// sends one, and following it would send the notification to another host.
+/// Settings shared by the real client and the test ones: the built-in CA roots (so the image
+/// needs no CA bundle) and no redirects (Apple never sends one, and following it would send the
+/// notification to another host).
 fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    crate::tls::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)

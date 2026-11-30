@@ -1,4 +1,5 @@
-//! Client for the Hermes API server, reached over the internal Docker network in plain HTTP.
+//! Client for the Hermes API server, reached over the internal Docker network in plain HTTP
+//! (HTTPS works too, verified against the built-in roots of [`crate::tls`]).
 
 use std::{fmt::Write as _, time::Duration};
 
@@ -44,7 +45,7 @@ pub struct HermesClient {
 
 impl HermesClient {
     pub fn new(config: &Config) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::tls::client_builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .expect("the HTTP client configuration is static and valid");

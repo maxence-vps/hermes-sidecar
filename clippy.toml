@@ -1,0 +1,7 @@
+# Every HTTP client starts from `tls::client_builder`, which brings the built-in CA roots: the
+# platform verifier fails on images without a CA bundle (see src/tls.rs).
+disallowed-methods = [
+    { path = "reqwest::Client::builder", reason = "use crate::tls::client_builder (built-in CA roots)" },
+    { path = "reqwest::Client::new", reason = "use crate::tls::client_builder (built-in CA roots)" },
+    { path = "reqwest::ClientBuilder::new", reason = "use crate::tls::client_builder (built-in CA roots)" },
+]

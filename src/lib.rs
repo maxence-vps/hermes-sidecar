@@ -18,6 +18,7 @@ pub mod routes;
 pub mod sessions;
 pub mod state;
 pub mod stream;
+pub mod tls;
 
 pub use config::Config;
 pub use routes::router;
