@@ -17,6 +17,7 @@ use hermes_sidecar::{
     db,
     hermes::HermesClient,
     push::{Device, Environment, Notification, Platform, Push, PushSender},
+    stream::StreamRelay,
 };
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -107,6 +108,7 @@ impl Setup {
             self.hermes_client.clone(),
             self.push.clone(),
             self.pool.clone(),
+            StreamRelay::default(),
         )
     }
 
@@ -313,6 +315,7 @@ async fn an_unreachable_hermes_does_not_count_as_the_first_poll() {
             HermesClient::new(&config),
             setup.push.clone(),
             setup.pool.clone(),
+            StreamRelay::default(),
         )
     };
     assert!(dead.poll().await.is_err());

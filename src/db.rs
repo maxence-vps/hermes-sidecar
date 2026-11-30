@@ -69,6 +69,7 @@ mod tests {
                 "project_conversations",
                 "project_repositories",
                 "projects",
+                "reminder_links",
                 "seen_cron_sessions",
                 "sidecar_state"
             ]

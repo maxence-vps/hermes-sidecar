@@ -64,7 +64,12 @@ async fn main() {
     };
     // Scheduled runs cannot reach the app through Hermes: notify them from here.
     if let Some(push) = &state.push {
-        let watch = CronWatch::new(state.hermes.clone(), push.clone(), state.db.clone());
+        let watch = CronWatch::new(
+            state.hermes.clone(),
+            push.clone(),
+            state.db.clone(),
+            state.streams.clone(),
+        );
         tokio::spawn(watch.run(cron_watch::POLL_INTERVAL));
     }
     let app = router(state);

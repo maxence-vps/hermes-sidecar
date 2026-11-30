@@ -11,13 +11,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::{
     hermes::{HermesClient, HermesError, encode_path_segment},
     push::{Notification, Push},
-    stream::{iso8601_now, validate_session_id},
+    reminders,
+    stream::{self, StreamRelay, iso8601_now, validate_session_id},
 };
 
 /// How often Hermes is asked for its cron sessions.
@@ -51,16 +52,19 @@ pub struct CronWatch {
     hermes: HermesClient,
     push: Push,
     db: SqlitePool,
+    /// Where a reminder is delivered as a turn in the conversation that asked for it.
+    streams: StreamRelay,
     /// Polls that reached Hermes so far, to prune once in a while.
     polls: AtomicU32,
 }
 
 impl CronWatch {
-    pub fn new(hermes: HermesClient, push: Push, db: SqlitePool) -> Self {
+    pub fn new(hermes: HermesClient, push: Push, db: SqlitePool, streams: StreamRelay) -> Self {
         Self {
             hermes,
             push,
             db,
+            streams,
             polls: AtomicU32::new(0),
         }
     }
@@ -101,7 +105,13 @@ impl CronWatch {
                 if baseline || session.end_reason.as_deref() != Some(COMPLETE) || is_old(ended_at) {
                     continue;
                 }
-                if self.ended_silently(&session.id).await {
+                let reply = self.last_reply(&session.id).await;
+                if reply.as_deref().is_some_and(is_silence) {
+                    continue;
+                }
+                if let Some(reply) = &reply
+                    && self.deliver_to_conversation(&session.id, reply).await
+                {
                     continue;
                 }
                 self.push
@@ -150,9 +160,77 @@ impl CronWatch {
         })
     }
 
-    /// Whether the run's last reply is a "nothing to say" marker such as `[SILENT]`. On any doubt
-    /// (Hermes unreachable, no reply found) it is not: an extra notification beats a missing one.
-    async fn ended_silently(&self, session_id: &str) -> bool {
+    /// Delivers the reply of run `run_id` into the conversation linked to its job, if any: starts a
+    /// turn there (the agent gives the reminder; its end notifies the Devices), then deletes the
+    /// run's session. False when the run has no linked conversation or the turn could not start:
+    /// the run then stays and is notified as before.
+    async fn deliver_to_conversation(&self, run_id: &str, reply: &str) -> bool {
+        match reminders::has_links(&self.db).await {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the reminder links");
+                return false;
+            }
+        }
+        let Some(first) = self.first_user_message(run_id).await else {
+            return false;
+        };
+        let target = match reminders::target_of_run(&self.hermes, &self.db, &first).await {
+            Ok(Some(target)) => target,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(%error, "cannot find the conversation of a scheduled run");
+                return false;
+            }
+        };
+        let request = json!({ "message": reminders::delivery_message(&target.job.name, reply) });
+        let started = stream::start_turn(
+            &self.hermes,
+            Some(self.push.clone()),
+            &self.streams,
+            &target.session_id,
+            request,
+        )
+        .await;
+        if let Err(error) = started {
+            tracing::warn!(%error, job_id = %target.job.id, "cannot deliver a reminder to its conversation");
+            return false;
+        }
+        tracing::info!(job_id = %target.job.id, session_id = %target.session_id, "reminder delivered to its conversation");
+        // The reminder now lives in the conversation: the run's own session would show it twice.
+        if let Err(error) = reminders::delete_session(&self.hermes, run_id).await {
+            tracing::warn!(%error, "cannot delete the session of a delivered scheduled run");
+        }
+        true
+    }
+
+    /// The text of the run's first user message: Hermes's cron instructions, then the job's prompt.
+    async fn first_user_message(&self, session_id: &str) -> Option<String> {
+        let path = format!(
+            "/api/sessions/{}/messages?order=oldest&limit=5",
+            encode_path_segment(session_id)
+        );
+        let answer = match self.hermes.get(&path).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the first message of a scheduled run");
+                return None;
+            }
+        };
+        answer
+            .body
+            .as_ref()
+            .and_then(|body| body.get("data"))
+            .and_then(Value::as_array)?
+            .iter()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .find_map(message_text)
+    }
+
+    /// The run's last reply, or `None` when it cannot be read. A `None` is not silence: an extra
+    /// notification beats a missing one.
+    async fn last_reply(&self, session_id: &str) -> Option<String> {
         // A valid id may still hold `?`, `#` or `%`: encoded, it cannot change the route or query.
         let path = format!(
             "/api/sessions/{}/messages?order=latest&limit=10",
@@ -162,7 +240,7 @@ impl CronWatch {
             Ok(answer) => answer.body,
             Err(error) => {
                 tracing::warn!(%error, "cannot read the last message of a scheduled run");
-                return false;
+                return None;
             }
         };
         messages
@@ -176,7 +254,6 @@ impl CronWatch {
                     .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
                     .find_map(message_text)
             })
-            .is_some_and(|text| is_silence(&text))
     }
 
     /// Which of these runs are already recorded, in one read: a quiet poll writes nothing.

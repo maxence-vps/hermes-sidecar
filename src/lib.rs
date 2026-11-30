@@ -13,6 +13,7 @@ pub mod hermes;
 pub mod media;
 pub mod projects;
 pub mod push;
+pub mod reminders;
 pub mod repository_url;
 pub mod routes;
 pub mod sessions;

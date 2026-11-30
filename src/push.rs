@@ -157,6 +157,11 @@ pub struct Push {
 }
 
 impl Push {
+    /// The sidecar's database, which also holds the reminder links.
+    pub(crate) fn db(&self) -> &SqlitePool {
+        &self.db
+    }
+
     pub fn new(sender: Arc<dyn PushSender>, db: SqlitePool) -> Self {
         Self { sender, db }
     }

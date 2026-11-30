@@ -158,6 +158,14 @@ Hermes cannot deliver the output of a scheduled (cron) job to the app: its API i
 
 Each run notifies at most once: the sessions already looked at are kept in the database for 30 days. The first poll after push notifications are turned on only records the existing runs. A notification can therefore come up to a minute after the run ends.
 
+#### Reminders delivered into their conversation
+
+Hermes keeps no origin for a job created from an API session, so a reminder asked for in a conversation of the app would land in a session of its own. With push notifications on, the sidecar links it back:
+
+- Before each relayed turn it reads `GET /api/jobs?include_disabled=true`. If the turn called the `cronjob` tool, the jobs that appeared during the turn are linked to that conversation (`reminder_links`, migration 0004).
+- When a run ends with a reply, the cron watch looks for its job: the run's first message holds the job's prompt after Hermes's cron instructions. For a linked job, it starts a relayed turn in the conversation with a message starting with `[SCHEDULED REMINDER: <job name>]` and holding the run's reply, so the agent gives the reminder there, in context; the end of that turn sends the usual "New reply" notification. The run's own session is then deleted.
+- When the conversation cannot take the turn (deleted, Hermes down), the run stays and is notified as before. A link to a job Hermes no longer has is dropped. Jobs created before this version, or outside a relayed turn, are not linked.
+
 ## Database
 
 The sidecar keeps its own data (projects, see `GLOSSARY.md`) in a SQLite file at `DATABASE_PATH`, never in Hermes's database. See `docs/adr/0001-sqlite-for-sidecar-data.md`.

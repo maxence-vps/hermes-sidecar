@@ -33,6 +33,7 @@ use crate::{
     hermes::{HermesClient, HermesError},
     projects::validate_conversation_id,
     push::{Notification, Push},
+    reminders,
     state::AppState,
 };
 
@@ -92,21 +93,33 @@ async fn chat_stream(
 ) -> Result<Response, AppError> {
     validate_session_id(&session_id)?;
     let request = parse_request(body)?;
-    let handle = state.streams.begin(&session_id)?;
-    let events = handle.turn.events();
-
-    // The turn runs in its own task, so that it goes on if this request is dropped, even before
-    // Hermes answers.
-    let (ready_tx, ready_rx) = oneshot::channel();
-    tokio::spawn(run_turn(
-        state.hermes.clone(),
+    let events = start_turn(
+        &state.hermes,
         state.push.clone(),
-        handle,
+        &state.streams,
+        &session_id,
         request,
-        ready_tx,
-    ));
+    )
+    .await?;
+    Ok(sse_response(events))
+}
+
+/// Starts a relayed turn in `session_id` with `request` (the body for Hermes) and returns its
+/// events once Hermes accepted it. The turn runs in its own task, so it goes on if the caller
+/// drops the events, even before Hermes answers. Also used by the cron watch to deliver a reminder.
+pub(crate) async fn start_turn(
+    hermes: &HermesClient,
+    push: Option<Push>,
+    streams: &StreamRelay,
+    session_id: &str,
+    request: Value,
+) -> Result<impl Stream<Item = Bytes> + Send + use<>, AppError> {
+    let handle = streams.begin(session_id)?;
+    let events = handle.turn.events();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    tokio::spawn(run_turn(hermes.clone(), push, handle, request, ready_tx));
     match ready_rx.await {
-        Ok(Ok(())) => Ok(sse_response(events)),
+        Ok(Ok(())) => Ok(events),
         Ok(Err(error)) => Err(hermes_error(error)),
         Err(_) => Err(AppError::RelayFailed),
     }
@@ -252,6 +265,12 @@ async fn run_turn(
     request: Value,
     ready: oneshot::Sender<Result<(), HermesError>>,
 ) {
+    // With push on, the jobs that exist before the turn tell which ones it created (see
+    // `reminders`). Without the list, the turn just links nothing.
+    let jobs_before = match &push {
+        Some(_) => reminders::job_ids(&hermes).await.ok(),
+        None => None,
+    };
     let response = match hermes.chat_stream(&handle.session_id, &request).await {
         Ok(response) => response,
         Err(error) => {
@@ -263,11 +282,18 @@ async fn run_turn(
     };
     // The client may be gone already: the turn goes on anyway.
     let _ = ready.send(Ok(()));
-    let outcome = read_events(&handle.turn, response).await;
+    let mut tracker = OutcomeTracker::default();
+    let outcome = read_events_into(&handle.turn, response, &mut tracker).await;
     let session_id = handle.session_id.clone();
     drop(handle);
     tracing::debug!(%session_id, ?outcome, "turn finished");
-    if let (TurnOutcome::Completed, Some(push)) = (outcome, push) {
+    let Some(push) = push else { return };
+    if tracker.used_cron_tool
+        && let Some(before) = jobs_before
+    {
+        reminders::link_new_jobs(&hermes, push.db(), &session_id, &before).await;
+    }
+    if outcome == TurnOutcome::Completed {
         push.notify(&Notification::reply(&session_id)).await;
     }
 }
@@ -287,6 +313,8 @@ enum TurnOutcome {
 #[derive(Default)]
 struct OutcomeTracker {
     failed: bool,
+    /// The agent called the tool that creates cron jobs (`reminders::CRON_TOOL`).
+    used_cron_tool: bool,
 }
 
 impl OutcomeTracker {
@@ -295,6 +323,16 @@ impl OutcomeTracker {
         match event_name(event).as_deref() {
             Some("error" | "run.failed") => {
                 self.failed = true;
+                None
+            }
+            Some("tool.started") => {
+                if event_data(event)
+                    .and_then(|data| data.get("tool_name")?.as_str().map(str::to_owned))
+                    .as_deref()
+                    == Some(reminders::CRON_TOOL)
+                {
+                    self.used_cron_tool = true;
+                }
                 None
             }
             Some("done") if self.failed => Some(TurnOutcome::Failed),
@@ -306,10 +344,19 @@ impl OutcomeTracker {
 
 /// Reads the SSE body of Hermes into `turn`, one event at a time, until `done`, the end of the
 /// body, or a failure (logged as a last `error` event).
+#[cfg(test)]
 async fn read_events(turn: &Turn, response: reqwest::Response) -> TurnOutcome {
+    read_events_into(turn, response, &mut OutcomeTracker::default()).await
+}
+
+/// [`read_events`], recording what the turn did in `tracker`.
+async fn read_events_into(
+    turn: &Turn,
+    response: reqwest::Response,
+    tracker: &mut OutcomeTracker,
+) -> TurnOutcome {
     let mut body = pin!(response.bytes_stream());
     let mut framer = Framer::default();
-    let mut tracker = OutcomeTracker::default();
     loop {
         let chunk = match tokio::time::timeout(IDLE_TIMEOUT, body.next()).await {
             Ok(Some(Ok(chunk))) => chunk,
@@ -419,6 +466,19 @@ fn event_name(event: &[u8]) -> Option<String> {
 fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let value = line.strip_prefix(name)?.strip_prefix(':')?;
     Some(value.strip_prefix(' ').unwrap_or(value))
+}
+
+/// The JSON of an SSE event's `data` lines, if any.
+fn event_data(event: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(event).ok()?;
+    let data: Vec<&str> = text
+        .lines()
+        .filter_map(|line| field(line, "data"))
+        .collect();
+    if data.is_empty() {
+        return None;
+    }
+    serde_json::from_str(&data.join("\n")).ok()
 }
 
 /// Extracts a message ID from an SSE event data payload, if present.
