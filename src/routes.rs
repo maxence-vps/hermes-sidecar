@@ -19,7 +19,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     auth::require_api_key,
-    docs,
+    devices, docs,
     error::{AppError, ErrorBody},
     files, media, projects, sessions,
     state::AppState,
@@ -39,6 +39,7 @@ pub const BEARER_SCHEME: &str = "bearer";
     modifiers(&BearerAuth),
     tags(
         (name = "sidecar", description = "Sidecar endpoints"),
+        (name = "devices", description = "Devices that get a push notification when the agent has replied"),
         (name = "files", description = "Download files from the configured workspace root directory"),
         (name = "projects", description = "Projects group Conversations (Hermes sessions) and git Repositories"),
         (name = "sessions", description = "Hermes sessions (Conversations), proxied with their side effects on projects"),
@@ -67,6 +68,7 @@ pub fn router(state: AppState) -> Router {
     let protected = OpenApiRouter::new()
         .routes(routes!(status))
         .routes(routes!(get_media))
+        .merge(devices::router())
         .merge(files::router())
         .merge(projects::router())
         .merge(sessions::router())

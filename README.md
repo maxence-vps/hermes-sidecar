@@ -24,6 +24,10 @@ Every route except `/health` requires `Authorization: Bearer <API_SERVER_KEY>`, 
 | `BIND_ADDR` | no | `0.0.0.0:8080` | Listen address. |
 | `HERMES_MEDIA_DIR` | no | | Hermes `native-inputs` folder, mounted read-only, that `GET /media/{sha256}` reads. Must be absolute. Unset, the route answers `503`. See [Images](#images). |
 | `HERMES_FILES_DIR` | no | | Root folder that `GET /files/{*path}` serves, mounted read-only. Must be absolute. Unset, the route answers `503`. See [Files](#files). |
+| `APNS_KEY_PATH` | no | | Absolute path of the APNs signing key (`.p8`), mounted read-only. With the three below, turns push notifications on. See [Push notifications](#push-notifications). |
+| `APNS_KEY_ID` | no | | Id of that key, from the Apple Developer portal. |
+| `APNS_TEAM_ID` | no | | Apple Developer team id. |
+| `APNS_TOPIC` | no | | The app's bundle id. |
 | `API_DOCS_ENABLED` | no | `false` | Serves the OpenAPI spec and the Scalar docs (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`). Any other value stops startup. |
 | `RUST_LOG` | no | `info` | Log filter. |
 
@@ -53,6 +57,8 @@ Every route except `/health` requires `Authorization: Bearer <API_SERVER_KEY>`, 
 | `DELETE` | `/projects/{id}/repositories/{repository_id}` | yes | Detaches a repository. `204`. |
 | `PUT` | `/projects/{id}/conversations/{conversation_id}` | yes | Puts a conversation in a project, moving it from another one. `204`. |
 | `DELETE` | `/projects/{id}/conversations/{conversation_id}` | yes | Takes a conversation out of a project. `204`. |
+| `PUT` | `/devices/{token}` | yes | Registers a device for push notifications from `{"platform", "environment"}`. `204`. See [Push notifications](#push-notifications). |
+| `DELETE` | `/devices/{token}` | yes | Unregisters a device, also when unknown. `204`. |
 | `GET` | `/openapi.json` | no | OpenAPI spec. Only when `API_DOCS_ENABLED=true`. |
 | `GET` | `/docs` | no | [Scalar](https://scalar.com) API reference. Only when `API_DOCS_ENABLED=true`. |
 
@@ -129,12 +135,35 @@ When a client initiates an agent turn directly through Hermes `POST /api/session
 - If active, returns `200 OK` (`text/event-stream`), replays buffered events in order (or events after `Last-Event-ID` if provided), and continues streaming live events until `done`.
 - If no stream is active, returns `404 stream_not_active`.
 
+## Push notifications
+
+When a turn relayed by `POST /sessions/{id}/chat/stream` completes, the sidecar sends a notification through the Apple Push Notification service (APNs) to every registered device, whether or not a client is still attached. It is off unless all four `APNS_*` variables are set; a partial set stops startup, and so does a key file that cannot be read or is not a P-256 key in PKCS#8 PEM.
+
+- `PUT /devices/{token}` registers a device, or updates it: `{"platform": "ios" | "macos", "environment": "sandbox" | "production"}`. The token is the APNs device token in hex (16 to 400 characters, stored lowercase), else `422 invalid_device_token`; an unknown platform or environment is `422 invalid_body`. A build run from Xcode gets `sandbox` tokens, an ad hoc or App Store build `production` ones.
+- `DELETE /devices/{token}` unregisters it, and answers `204` also for an unknown token.
+- Without the `APNS_*` variables, both answer `503 push_not_configured`.
+- A turn completes when Hermes sends `done` with no `error` or `run.failed` before it. A failed turn, or one whose stream breaks or ends without `done`, notifies nobody.
+- The notification is generic, so the reply never goes through Apple: `{"aps": {"alert": {"title": "Hermes", "body": "New reply"}, "sound": "default", "thread-id": "<session_id>"}, "session_id": "<session_id>"}`.
+- It is sent over HTTP/2 to `api.push.apple.com` or `api.sandbox.push.apple.com` (per device `environment`), port 443, with an ES256 provider token reused for 40 minutes. TLS uses roots built into the binary, so the image needs no CA bundle.
+- APNs answers `410`, or `400 BadDeviceToken` / `DeviceTokenNotForTopic`: the device is deleted (logged as a warning, since a wrong `environment` also gives `BadDeviceToken`). `403 ExpiredProviderToken` / `InvalidProviderToken`: a new token is signed and the notification sent once more. Other failures are logged; the device is kept.
+- Turns live in memory, so a restart during a turn loses its notification.
+
+### Scheduled runs
+
+Hermes cannot deliver the output of a scheduled (cron) job to the app: its API is stateless, so `deliver: origin` and `deliver: local` both leave the message in a new session with the source `cron`. With push notifications on, the sidecar asks Hermes for those sessions every 60 seconds (`GET /api/sessions?source=cron&limit=50&offset=…`, reading older pages only while they bring new runs, 10 pages at most) and sends `{"aps": {"alert": {"title": "Hermes", "body": "New message"}, …}, "session_id": "<session_id>"}` for each run that:
+
+- has ended, with `end_reason` `cron_complete` (the last message is a reply of the agent);
+- did not reply with a silence marker (`[SILENT]`, `SILENT`, `NO_REPLY`, `NO REPLY` and their formatted or damaged variants, ported from Hermes's `is_autonomous_silence_response`; a variant it does not know still notifies);
+- ended less than an hour ago, so a sidecar that was down does not send a burst of old runs.
+
+Each run notifies at most once: the sessions already looked at are kept in the database for 30 days. The first poll after push notifications are turned on only records the existing runs. A notification can therefore come up to a minute after the run ends.
+
 ## Database
 
 The sidecar keeps its own data (projects, see `GLOSSARY.md`) in a SQLite file at `DATABASE_PATH`, never in Hermes's database. See `docs/adr/0001-sqlite-for-sidecar-data.md`.
 
 - The file is created if missing, in WAL mode (SQLite also writes `-wal` and `-shm` files next to it, so mount a directory, not the file).
-- The migrations in `migrations/` are embedded in the binary and applied at startup. Startup fails if the file cannot be opened or migrated.
+- The migrations in `migrations/` are embedded in the binary and applied at startup. Startup fails if the file cannot be opened or migrated, which includes a file migrated by a newer version: going back to an older binary needs a copy of the file from before.
 - The image creates `/data` owned by `10000:10000`, so a new named volume mounted there is writable by the sidecar.
 
 ## Projects

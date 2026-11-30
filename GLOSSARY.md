@@ -11,3 +11,6 @@ _Avoid_: repo
 
 **Turn**: A single exchange where the user sends a message and Hermes runs its agent until completion.
 _Avoid_: run, interaction
+
+**Device**: An iPhone, iPad or Mac on which the app turned notifications on, known by its APNs device token. Every Device gets a notification when a Turn relayed by the sidecar completes.
+_Avoid_: client, installation, subscriber

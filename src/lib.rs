@@ -1,14 +1,18 @@
 //! Sidecar API that adds custom endpoints next to a self-hosted Hermes Agent instance.
 
+pub mod apns;
 pub mod auth;
 pub mod config;
+pub mod cron_watch;
 pub mod db;
+pub mod devices;
 pub mod docs;
 pub mod error;
 pub mod files;
 pub mod hermes;
 pub mod media;
 pub mod projects;
+pub mod push;
 pub mod repository_url;
 pub mod routes;
 pub mod sessions;

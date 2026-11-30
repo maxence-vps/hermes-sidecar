@@ -32,6 +32,7 @@ use crate::{
     error::{AppError, ErrorBody},
     hermes::{HermesClient, HermesError},
     projects::validate_conversation_id,
+    push::{Notification, Push},
     state::AppState,
 };
 
@@ -97,7 +98,13 @@ async fn chat_stream(
     // The turn runs in its own task, so that it goes on if this request is dropped, even before
     // Hermes answers.
     let (ready_tx, ready_rx) = oneshot::channel();
-    tokio::spawn(run_turn(state.hermes.clone(), handle, request, ready_tx));
+    tokio::spawn(run_turn(
+        state.hermes.clone(),
+        state.push.clone(),
+        handle,
+        request,
+        ready_tx,
+    ));
     match ready_rx.await {
         Ok(Ok(())) => Ok(sse_response(events)),
         Ok(Err(error)) => Err(hermes_error(error)),
@@ -237,8 +244,10 @@ fn sse_response(events: impl Stream<Item = Bytes> + Send + 'static) -> Response 
 
 /// Runs a turn to its end, whatever happens to the client: calls Hermes, tells the handler how it
 /// answered, then reads the events into the log of the turn. Dropping `handle` frees the session.
+/// A turn that completed then notifies the registered Devices, once the session is free.
 async fn run_turn(
     hermes: HermesClient,
+    push: Option<Push>,
     handle: TurnHandle,
     request: Value,
     ready: oneshot::Sender<Result<(), HermesError>>,
@@ -254,15 +263,53 @@ async fn run_turn(
     };
     // The client may be gone already: the turn goes on anyway.
     let _ = ready.send(Ok(()));
-    read_events(&handle.turn, response).await;
-    tracing::debug!(session_id = %handle.session_id, "turn finished");
+    let outcome = read_events(&handle.turn, response).await;
+    let session_id = handle.session_id.clone();
+    drop(handle);
+    tracing::debug!(%session_id, ?outcome, "turn finished");
+    if let (TurnOutcome::Completed, Some(push)) = (outcome, push) {
+        push.notify(&Notification::reply(&session_id)).await;
+    }
+}
+
+/// How a turn ended, as read from the Hermes stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnOutcome {
+    /// `done`, with no `error` or `run.failed` before it.
+    Completed,
+    /// `done` after an `error` or `run.failed`, or a stream the sidecar gave up on.
+    Failed,
+    /// The body ended without `done`.
+    Incomplete,
+}
+
+/// Follows the events of a turn to tell how it ended.
+#[derive(Default)]
+struct OutcomeTracker {
+    failed: bool,
+}
+
+impl OutcomeTracker {
+    /// Records `event`; returns the outcome once it is `done`.
+    fn record(&mut self, event: &[u8]) -> Option<TurnOutcome> {
+        match event_name(event).as_deref() {
+            Some("error" | "run.failed") => {
+                self.failed = true;
+                None
+            }
+            Some("done") if self.failed => Some(TurnOutcome::Failed),
+            Some("done") => Some(TurnOutcome::Completed),
+            _ => None,
+        }
+    }
 }
 
 /// Reads the SSE body of Hermes into `turn`, one event at a time, until `done`, the end of the
 /// body, or a failure (logged as a last `error` event).
-async fn read_events(turn: &Turn, response: reqwest::Response) {
+async fn read_events(turn: &Turn, response: reqwest::Response) -> TurnOutcome {
     let mut body = pin!(response.bytes_stream());
     let mut framer = Framer::default();
+    let mut tracker = OutcomeTracker::default();
     loop {
         let chunk = match tokio::time::timeout(IDLE_TIMEOUT, body.next()).await {
             Ok(Some(Ok(chunk))) => chunk,
@@ -270,23 +317,23 @@ async fn read_events(turn: &Turn, response: reqwest::Response) {
                 let error = HermesError::InvalidResponse(error);
                 tracing::warn!(%error, "the Hermes stream failed");
                 turn.push(error_event(&error.to_string()));
-                return;
+                return TurnOutcome::Failed;
             }
             Ok(None) => break,
             Err(_) => {
                 tracing::warn!("Hermes sent nothing for 30 minutes, giving up on the turn");
                 turn.push(error_event("Hermes sent nothing for 30 minutes"));
-                return;
+                return TurnOutcome::Failed;
             }
         };
         for event in framer.push(&chunk) {
             if let Some(msg_id) = extract_message_id(&event) {
                 turn.set_message_id(msg_id);
             }
-            let done = event_name(&event).as_deref() == Some("done");
+            let outcome = tracker.record(&event);
             turn.push(event);
-            if done {
-                return;
+            if let Some(outcome) = outcome {
+                return outcome;
             }
         }
     }
@@ -294,8 +341,13 @@ async fn read_events(turn: &Turn, response: reqwest::Response) {
         if let Some(msg_id) = extract_message_id(&event) {
             turn.set_message_id(msg_id);
         }
+        let outcome = tracker.record(&event);
         turn.push(event);
+        if let Some(outcome) = outcome {
+            return outcome;
+        }
     }
+    TurnOutcome::Incomplete
 }
 
 /// The `error` event the sidecar adds when the Hermes stream fails.
@@ -417,7 +469,7 @@ fn add_event_id(event: &[u8], id: usize) -> Bytes {
 }
 
 /// Formats current UTC time as an ISO 8601 / RFC 3339 string.
-fn iso8601_now() -> String {
+pub(crate) fn iso8601_now() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = SystemTime::now();
     let duration = now.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -760,5 +812,122 @@ mod tests {
             extract_message_id(b"event: run.started\ndata: {}\n\n"),
             None
         );
+    }
+
+    fn outcome_of(events: &[&[u8]]) -> Option<TurnOutcome> {
+        let mut tracker = OutcomeTracker::default();
+        events.iter().find_map(|event| tracker.record(event))
+    }
+
+    #[test]
+    fn a_turn_completes_on_done_without_failure() {
+        assert_eq!(
+            outcome_of(&[
+                b"event: run.started\ndata: {}\n\n",
+                b"event: run.completed\ndata: {}\n\n",
+                b"event: done\ndata: {}\n\n",
+            ]),
+            Some(TurnOutcome::Completed)
+        );
+        assert_eq!(
+            outcome_of(&[b"data: {\"type\": \"done\"}\n\n"]),
+            Some(TurnOutcome::Completed)
+        );
+    }
+
+    #[test]
+    fn a_turn_fails_on_error_or_run_failed_before_done() {
+        for failure in [
+            &b"event: error\ndata: {}\n\n"[..],
+            b"event: run.failed\ndata: {\"error\": \"boom\"}\n\n",
+        ] {
+            assert_eq!(
+                outcome_of(&[failure, b"event: done\ndata: {}\n\n"]),
+                Some(TurnOutcome::Failed)
+            );
+        }
+        assert_eq!(outcome_of(&[b"event: run.started\ndata: {}\n\n"]), None);
+    }
+
+    #[test]
+    fn a_failure_is_remembered_and_read_from_the_data_too() {
+        assert_eq!(
+            outcome_of(&[
+                b"data: {\"type\": \"error\"}\n\n",
+                b"event: assistant.delta\ndata: {}\n\n",
+                b"event: run.completed\ndata: {}\n\n",
+                b"data: {\"type\": \"done\"}\n\n",
+            ]),
+            Some(TurnOutcome::Failed)
+        );
+        assert_eq!(
+            outcome_of(&[
+                b"event: run.failed\r\ndata: {}\r\n\r\n",
+                b"event: done\r\ndata: {}\r\n\r\n",
+            ]),
+            Some(TurnOutcome::Failed)
+        );
+        // Only the event type counts, not what the agent wrote.
+        assert_eq!(
+            outcome_of(&[
+                b": keep-alive\n\n",
+                b"event: assistant.delta\ndata: {\"delta\": \"event: error\", \"type\": \"error\"}\n\n",
+                b"event: done\ndata: {}\n\n",
+            ]),
+            Some(TurnOutcome::Completed)
+        );
+    }
+
+    /// Reads `body` as the Hermes stream of a turn. Returns the outcome and the events logged.
+    async fn read(body: &'static str) -> (TurnOutcome, Vec<Bytes>) {
+        let turn = Turn::new();
+        let response = reqwest::Response::from(axum::http::Response::new(body));
+        let outcome = read_events(&turn, response).await;
+        let events = turn.log.borrow().events.clone();
+        (outcome, events)
+    }
+
+    #[tokio::test]
+    async fn reads_the_outcome_of_a_stream() {
+        let (outcome, events) =
+            read("event: run.started\ndata: {}\n\nevent: done\ndata: {}\n\n").await;
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(events.len(), 2);
+
+        let (outcome, _) = read("event: error\ndata: {}\n\nevent: done\ndata: {}\n\n").await;
+        assert_eq!(outcome, TurnOutcome::Failed);
+
+        for body in [
+            "",
+            "\n",
+            "event: run.started\ndata: {}\n\n",
+            "event: run.started",
+        ] {
+            assert_eq!(read(body).await.0, TurnOutcome::Incomplete, "{body:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stops_reading_at_done() {
+        // An `error` after `done` is not part of the turn.
+        let (outcome, events) = read("event: done\ndata: {}\n\nevent: error\ndata: {}\n\n").await;
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(text(&events), ["id: 1\nevent: done\ndata: {}\n\n"]);
+    }
+
+    #[tokio::test]
+    async fn reads_a_last_done_without_its_blank_line() {
+        let (outcome, events) = read("event: run.started\ndata: {}\n\nevent: done\ndata: {}").await;
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(text(&events)[1], "id: 2\nevent: done\ndata: {}\n\n");
+
+        let (outcome, _) = read("event: done\ndata: {}\n").await;
+        assert_eq!(outcome, TurnOutcome::Completed);
+
+        // A failure before it still counts.
+        let (outcome, _) = read("event: run.failed\ndata: {}\n\nevent: done\ndata: {}").await;
+        assert_eq!(outcome, TurnOutcome::Failed);
+        let (outcome, _) = read("event: run.failed\ndata: {}").await;
+        assert_eq!(outcome, TurnOutcome::Incomplete);
     }
 }
