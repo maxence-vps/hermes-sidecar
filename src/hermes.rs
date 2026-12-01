@@ -119,6 +119,22 @@ impl HermesClient {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<HermesJson, HermesError> {
+        let answer = self.request_any(method, path, body).await?;
+        if !(200..300).contains(&answer.status) {
+            return Err(HermesError::Status(answer.status));
+        }
+        Ok(answer)
+    }
+
+    /// Like [`Self::request_json`], but a non-2xx status is an answer too, with its body: for the
+    /// callers that tell Hermes's refusals apart and pass its message on. The body of a refusal
+    /// that is not JSON is `None`.
+    pub async fn request_any(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<HermesJson, HermesError> {
         let mut request = self
             .http
             .request(method, format!("{}{path}", self.base_url))
@@ -130,17 +146,16 @@ impl HermesClient {
         }
         let response = request.send().await.map_err(HermesError::Unreachable)?;
         let status = response.status();
-        if !status.is_success() {
-            return Err(HermesError::Status(status.as_u16()));
-        }
         let bytes = response
             .bytes()
             .await
             .map_err(HermesError::InvalidResponse)?;
         let body = if bytes.iter().all(u8::is_ascii_whitespace) {
             None
-        } else {
+        } else if status.is_success() {
             Some(serde_json::from_slice(&bytes).map_err(HermesError::InvalidJson)?)
+        } else {
+            serde_json::from_slice(&bytes).ok()
         };
         Ok(HermesJson {
             status: status.as_u16(),

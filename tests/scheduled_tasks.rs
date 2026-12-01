@@ -15,7 +15,7 @@ use axum::{
     extract::{Path, State},
     http::{Request, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use futures_util::stream;
 use hermes_sidecar::{
@@ -55,6 +55,8 @@ struct FakeHermes {
     missing: Mutex<Vec<String>>,
     chats: Mutex<Vec<(String, String)>>,
     deleted: Mutex<Vec<String>>,
+    /// Sessions whose deletion fails.
+    undeletable: Mutex<Vec<String>>,
 }
 
 impl FakeHermes {
@@ -92,6 +94,68 @@ async fn list_jobs(State(fake): State<Arc<FakeHermes>>) -> Json<Value> {
     Json(json!({ "jobs": fake.jobs.lock().unwrap().clone() }))
 }
 
+/// Like Hermes: applies the fields it knows, refuses a schedule it cannot read.
+async fn patch_job(
+    State(fake): State<Arc<FakeHermes>>,
+    Path(id): Path<String>,
+    Json(change): Json<Value>,
+) -> Response {
+    if change["schedule"] == "nonsense" {
+        let error = json!({ "error": "Invalid schedule 'nonsense'" });
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    let mut jobs = fake.jobs.lock().unwrap();
+    let Some(job) = jobs.iter_mut().find(|job| job["id"] == id.as_str()) else {
+        return job_not_found();
+    };
+    for field in ["name", "prompt"] {
+        if let Some(value) = change.get(field) {
+            job[field] = value.clone();
+        }
+    }
+    if let Some(schedule) = change["schedule"].as_str() {
+        job["schedule"] = json!({ "kind": "cron", "expr": schedule, "display": schedule });
+        job["schedule_display"] = json!(schedule);
+    }
+    Json(json!({ "job": job.clone() })).into_response()
+}
+
+fn job_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "Job not found" })),
+    )
+        .into_response()
+}
+
+fn set_paused(fake: &FakeHermes, id: &str, paused: bool) -> Response {
+    let mut jobs = fake.jobs.lock().unwrap();
+    let Some(job) = jobs.iter_mut().find(|job| job["id"] == id) else {
+        return job_not_found();
+    };
+    job["enabled"] = json!(!paused);
+    job["state"] = json!(if paused { "paused" } else { "scheduled" });
+    Json(json!({ "job": job.clone() })).into_response()
+}
+
+async fn pause_job(State(fake): State<Arc<FakeHermes>>, Path(id): Path<String>) -> Response {
+    set_paused(&fake, &id, true)
+}
+
+async fn resume_job(State(fake): State<Arc<FakeHermes>>, Path(id): Path<String>) -> Response {
+    set_paused(&fake, &id, false)
+}
+
+async fn delete_job(State(fake): State<Arc<FakeHermes>>, Path(id): Path<String>) -> Response {
+    let mut jobs = fake.jobs.lock().unwrap();
+    let before = jobs.len();
+    jobs.retain(|job| job["id"] != id.as_str());
+    if jobs.len() == before {
+        return job_not_found();
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
 async fn list_sessions(State(fake): State<Arc<FakeHermes>>) -> Json<Value> {
     let data = fake.sessions.lock().unwrap().clone();
     Json(json!({ "object": "list", "data": data, "has_more": false }))
@@ -112,6 +176,9 @@ async fn session_messages(
 }
 
 async fn delete_session(State(fake): State<Arc<FakeHermes>>, Path(id): Path<String>) -> StatusCode {
+    if fake.undeletable.lock().unwrap().contains(&id) {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
     fake.deleted.lock().unwrap().push(id.clone());
     fake.sessions
         .lock()
@@ -215,6 +282,9 @@ async fn setup() -> Setup {
     let hermes = Arc::new(FakeHermes::default());
     let app = Router::new()
         .route("/api/jobs", get(list_jobs))
+        .route("/api/jobs/{id}", patch(patch_job).delete(delete_job))
+        .route("/api/jobs/{id}/pause", post(pause_job))
+        .route("/api/jobs/{id}/resume", post(resume_job))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/{id}", delete(delete_session))
         .route("/api/sessions/{id}/messages", get(session_messages))
@@ -702,4 +772,204 @@ async fn the_scheduled_tasks_need_push_to_be_configured() {
     let (status, body) = get_json(&app, "/scheduled-tasks").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"]["code"], "push_not_configured");
+}
+
+// Modifying, pausing, resuming and deleting a recurring Scheduled Task.
+
+/// A request with the key and, when given, a JSON body.
+async fn call(app: &Router, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"));
+    let body = match body {
+        Some(body) => {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = app
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// A recurring task with two Runs linked to it.
+async fn setup_with_runs() -> Setup {
+    let setup = setup().await;
+    setup
+        .hermes
+        .add_recurring_job("job_mail", "Morning mail", MAIL_PROMPT);
+    let watch = setup.watch();
+    watch.poll().await.unwrap();
+    setup
+        .hermes
+        .add_titled_run("run_1", "Morning mail", MAIL_PROMPT);
+    setup
+        .hermes
+        .add_titled_run("run_2", "Morning mail", MAIL_PROMPT);
+    watch.poll().await.unwrap();
+    setup
+}
+
+#[tokio::test]
+async fn a_task_is_renamed_and_keeps_its_runs() {
+    let setup = setup_with_runs().await;
+    let app = setup.app();
+    let change = json!({ "name": "Mail digest", "schedule": "0 9 * * 1-5" });
+    let (status, task) = call(&app, "PATCH", "/scheduled-tasks/job_mail", Some(change)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(task["name"], "Mail digest");
+    assert_eq!(task["prompt"], MAIL_PROMPT);
+    assert_eq!(task["schedule"]["expr"], "0 9 * * 1-5");
+    assert_eq!(task["runs"].as_array().unwrap().len(), 2);
+
+    let (_, tasks) = get_json(&app, "/scheduled-tasks").await;
+    assert_eq!(tasks[0]["name"], "Mail digest");
+    assert_eq!(tasks[0]["runs"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_change_hermes_refuses_is_answered_with_its_message() {
+    let setup = setup_with_runs().await;
+    let app = setup.app();
+    let change = json!({ "schedule": "nonsense" });
+    let (status, body) = call(&app, "PATCH", "/scheduled-tasks/job_mail", Some(change)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], "scheduled_task_rejected");
+    assert_eq!(body["error"]["message"], "Invalid schedule 'nonsense'");
+
+    let (_, tasks) = get_json(&app, "/scheduled-tasks").await;
+    assert_eq!(tasks[0]["schedule"]["expr"], "0 8 * * *");
+}
+
+#[tokio::test]
+async fn a_change_needs_a_known_field() {
+    let setup = setup_with_runs().await;
+    let app = setup.app();
+    let (status, body) = call(&app, "PATCH", "/scheduled-tasks/job_mail", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_request");
+    let unknown = json!({ "enabled": false });
+    let (status, body) = call(&app, "PATCH", "/scheduled-tasks/job_mail", Some(unknown)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], "invalid_body");
+}
+
+#[tokio::test]
+async fn a_task_is_paused_and_resumed_with_its_runs() {
+    let setup = setup_with_runs().await;
+    let app = setup.app();
+    let (status, task) = call(&app, "POST", "/scheduled-tasks/job_mail/pause", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(task["paused"], true);
+    assert_eq!(task["next_run_at"], Value::Null);
+    assert_eq!(task["runs"].as_array().unwrap().len(), 2);
+
+    let (status, task) = call(&app, "POST", "/scheduled-tasks/job_mail/resume", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(task["paused"], false);
+    assert_eq!(task["runs"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn deleting_a_task_deletes_its_runs_and_their_forks() {
+    let setup = setup_with_runs().await;
+    // The user replied to the first Run, then to that reply's conversation: two forks.
+    {
+        let mut sessions = setup.hermes.sessions.lock().unwrap();
+        sessions
+            .push(json!({ "id": "fork_a", "source": "api_server", "parent_session_id": "run_1" }));
+        sessions
+            .push(json!({ "id": "fork_b", "source": "api_server", "parent_session_id": "fork_a" }));
+        sessions.push(json!({ "id": "other", "source": "api_server", "parent_session_id": null }));
+    }
+    let app = setup.app();
+    let (status, body) = call(&app, "DELETE", "/scheduled-tasks/job_mail", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({ "runs_deleted": 2, "runs_not_deleted": 0 }));
+
+    let mut deleted = setup.hermes.deleted.lock().unwrap().clone();
+    deleted.sort_unstable();
+    assert_eq!(deleted, ["fork_a", "fork_b", "run_1", "run_2"]);
+    assert!(setup.hermes.jobs.lock().unwrap().is_empty());
+    let (_, tasks) = get_json(&app, "/scheduled-tasks").await;
+    assert_eq!(tasks, json!([]));
+    let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_runs")
+        .fetch_one(&setup.pool)
+        .await
+        .unwrap();
+    assert_eq!(links, 0);
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_be_deleted_is_counted_and_left_alone() {
+    let setup = setup_with_runs().await;
+    setup
+        .hermes
+        .undeletable
+        .lock()
+        .unwrap()
+        .push("run_1".to_owned());
+    let (status, body) = call(&setup.app(), "DELETE", "/scheduled-tasks/job_mail", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({ "runs_deleted": 1, "runs_not_deleted": 1 }));
+    assert_eq!(*setup.hermes.deleted.lock().unwrap(), ["run_2"]);
+    // The task is gone all the same, and the Run that stays belongs to no task.
+    assert!(setup.hermes.jobs.lock().unwrap().is_empty());
+    let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_runs")
+        .fetch_one(&setup.pool)
+        .await
+        .unwrap();
+    assert_eq!(links, 0);
+}
+
+#[tokio::test]
+async fn the_write_routes_only_know_recurring_tasks() {
+    let setup = setup().await;
+    setup.hermes.add_job("job_orl", "Rappel ORL", PROMPT);
+    let app = setup.app();
+    let rename = || Some(json!({ "name": "x" }));
+    for (method, path, body) in [
+        ("PATCH", "/scheduled-tasks/job_orl", rename()),
+        ("PATCH", "/scheduled-tasks/unknown", rename()),
+        ("POST", "/scheduled-tasks/job_orl/pause", None),
+        ("POST", "/scheduled-tasks/unknown/resume", None),
+        ("DELETE", "/scheduled-tasks/job_orl", None),
+        ("DELETE", "/scheduled-tasks/unknown", None),
+    ] {
+        let (status, answer) = call(&app, method, path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        assert_eq!(
+            answer["error"]["code"], "scheduled_task_not_found",
+            "{method} {path}"
+        );
+    }
+    // The one-off task is untouched.
+    assert_eq!(setup.hermes.jobs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_write_routes_need_push_to_be_configured() {
+    let setup = setup().await;
+    let app = router(AppState::new(setup.config.clone(), setup.pool.clone()));
+    for (method, path) in [
+        ("PATCH", "/scheduled-tasks/job_mail"),
+        ("POST", "/scheduled-tasks/job_mail/pause"),
+        ("POST", "/scheduled-tasks/job_mail/resume"),
+        ("DELETE", "/scheduled-tasks/job_mail"),
+    ] {
+        let body = (method == "PATCH").then(|| json!({ "name": "x" }));
+        let (status, answer) = call(&app, method, path, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+        assert_eq!(answer["error"]["code"], "push_not_configured");
+    }
 }
