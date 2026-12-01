@@ -69,9 +69,9 @@ mod tests {
                 "project_conversations",
                 "project_repositories",
                 "projects",
-                "reminder_links",
                 "seen_cron_sessions",
-                "sidecar_state"
+                "sidecar_state",
+                "task_conversations"
             ]
         );
         let mode: String = sqlx::query_scalar("PRAGMA journal_mode")

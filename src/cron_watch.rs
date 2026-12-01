@@ -17,7 +17,7 @@ use sqlx::SqlitePool;
 use crate::{
     hermes::{HermesClient, HermesError, encode_path_segment},
     push::{Notification, Push},
-    reminders,
+    scheduled_tasks,
     stream::{self, StreamRelay, iso8601_now, validate_session_id},
 };
 
@@ -52,7 +52,7 @@ pub struct CronWatch {
     hermes: HermesClient,
     push: Push,
     db: SqlitePool,
-    /// Where a reminder is delivered as a turn in the conversation that asked for it.
+    /// Where a Run is delivered as a turn in the Conversation its task belongs to.
     streams: StreamRelay,
     /// Polls that reached Hermes so far, to prune once in a while.
     polls: AtomicU32,
@@ -161,22 +161,22 @@ impl CronWatch {
     }
 
     /// Delivers the reply of run `run_id` into the conversation linked to its job, if any: starts a
-    /// turn there (the agent gives the reminder; its end notifies the Devices), then deletes the
+    /// turn there (the agent gives its result; the end of that turn notifies the Devices), then deletes the
     /// run's session. False when the run has no linked conversation or the turn could not start:
     /// the run then stays and is notified as before.
     async fn deliver_to_conversation(&self, run_id: &str, reply: &str) -> bool {
-        match reminders::has_links(&self.db).await {
+        match scheduled_tasks::has_links(&self.db).await {
             Ok(true) => {}
             Ok(false) => return false,
             Err(error) => {
-                tracing::warn!(%error, "cannot read the reminder links");
+                tracing::warn!(%error, "cannot read the scheduled task links");
                 return false;
             }
         }
         let Some(first) = self.first_user_message(run_id).await else {
             return false;
         };
-        let target = match reminders::target_of_run(&self.hermes, &self.db, &first).await {
+        let target = match scheduled_tasks::target_of_run(&self.hermes, &self.db, &first).await {
             Ok(Some(target)) => target,
             Ok(None) => return false,
             Err(error) => {
@@ -184,7 +184,8 @@ impl CronWatch {
                 return false;
             }
         };
-        let request = json!({ "message": reminders::delivery_message(&target.job.name, reply) });
+        let request =
+            json!({ "message": scheduled_tasks::delivery_message(&target.task.name, reply) });
         let started = stream::start_turn(
             &self.hermes,
             Some(self.push.clone()),
@@ -194,12 +195,12 @@ impl CronWatch {
         )
         .await;
         if let Err(error) = started {
-            tracing::warn!(%error, job_id = %target.job.id, "cannot deliver a reminder to its conversation");
+            tracing::warn!(%error, task_id = %target.task.id, "cannot deliver a run to its conversation");
             return false;
         }
-        tracing::info!(job_id = %target.job.id, session_id = %target.session_id, "reminder delivered to its conversation");
-        // The reminder now lives in the conversation: the run's own session would show it twice.
-        if let Err(error) = reminders::delete_session(&self.hermes, run_id).await {
+        tracing::info!(task_id = %target.task.id, session_id = %target.session_id, "run delivered to its conversation");
+        // The Run now lives in the Conversation: its own session would show it twice.
+        if let Err(error) = scheduled_tasks::delete_session(&self.hermes, run_id).await {
             tracing::warn!(%error, "cannot delete the session of a delivered scheduled run");
         }
         true

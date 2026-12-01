@@ -16,6 +16,8 @@ Every route except `/health` requires `Authorization: Bearer <API_SERVER_KEY>`, 
 
 ## Configuration
 
+Every setting comes from the environment, and nothing specific to an installation is in the code. [`.env.example`](.env.example) lists them all: copy it to `.env` for a local run (`mise run run` loads it), pass that file to Docker with `--env-file`, or paste the same variables in your platform's settings (Dokploy: the application's Environment tab).
+
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `API_SERVER_KEY` | yes | | Key shared with Hermes. The sidecar refuses to start without it. |
@@ -158,13 +160,13 @@ Hermes cannot deliver the output of a scheduled (cron) job to the app: its API i
 
 Each run notifies at most once: the sessions already looked at are kept in the database for 30 days. The first poll after push notifications are turned on only records the existing runs. A notification can therefore come up to a minute after the run ends.
 
-#### Reminders delivered into their conversation
+#### Runs delivered into their Conversation
 
-Hermes keeps no origin for a job created from an API session, so a reminder asked for in a conversation of the app would land in a session of its own. With push notifications on, the sidecar links it back:
+Hermes keeps no origin for a Scheduled Task created from an API session, so a reminder asked for in a conversation of the app would land in a session of its own. With push notifications on, the sidecar links it back (see `docs/adr/0003-runs-delivered-into-their-conversation.md`):
 
-- Before each relayed turn it reads `GET /api/jobs?include_disabled=true`. If the turn called the `cronjob` tool, the jobs that appeared during the turn are linked to that conversation (`reminder_links`, migration 0004).
-- When a run ends with a reply, the cron watch looks for its job: the run's first message holds the job's prompt after Hermes's cron instructions. For a linked job, it starts a relayed turn in the conversation with a message starting with `[SCHEDULED REMINDER: <job name>]` and holding the run's reply, so the agent gives the reminder there, in context; the end of that turn sends the usual "New reply" notification. The run's own session is then deleted.
-- When the conversation cannot take the turn (deleted, Hermes down), the run stays and is notified as before. A link to a job Hermes no longer has is dropped. Jobs created before this version, or outside a relayed turn, are not linked.
+- Before each relayed turn it reads `GET /api/jobs?include_disabled=true`. If the turn called the `cronjob` tool, the **one-off** tasks (`schedule.kind` is `once`) that appeared during the turn are linked to that Conversation (table `task_conversations`). A recurring task is never linked: its Runs would flood the Conversation.
+- When a Run ends with a reply, the cron watch looks for its task: the Run's first message holds the task's prompt after Hermes's cron instructions. For a linked task, it starts a relayed turn in the Conversation with a message starting with `[SCHEDULED TASK: <task name>]` and holding the Run's reply, so the agent gives the result there, in context; the end of that turn sends the usual "New reply" notification. The Run's own session is then deleted.
+- When the Conversation cannot take the turn (deleted, Hermes down), the Run stays and is notified as before. A link to a task Hermes no longer has is dropped. Tasks created outside a relayed turn are not linked.
 
 ## Database
 
@@ -236,7 +238,8 @@ Tools are pinned with [mise](https://mise.jdx.dev).
 mise install          # Rust toolchain
 mise run test         # tests
 mise run lint         # rustfmt + clippy
-API_SERVER_KEY=dev-key HERMES_URL=http://localhost:8642 DATABASE_PATH="$PWD/sidecar.db" mise run run
+cp .env.example .env  # then fill it in (DATABASE_PATH must be absolute)
+mise run run          # the sidecar, with the settings of .env
 ```
 
 ## License

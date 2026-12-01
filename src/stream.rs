@@ -33,7 +33,7 @@ use crate::{
     hermes::{HermesClient, HermesError},
     projects::validate_conversation_id,
     push::{Notification, Push},
-    reminders,
+    scheduled_tasks,
     state::AppState,
 };
 
@@ -106,7 +106,7 @@ async fn chat_stream(
 
 /// Starts a relayed turn in `session_id` with `request` (the body for Hermes) and returns its
 /// events once Hermes accepted it. The turn runs in its own task, so it goes on if the caller
-/// drops the events, even before Hermes answers. Also used by the cron watch to deliver a reminder.
+/// drops the events, even before Hermes answers. Also used by the cron watch to deliver a Run.
 pub(crate) async fn start_turn(
     hermes: &HermesClient,
     push: Option<Push>,
@@ -266,9 +266,9 @@ async fn run_turn(
     ready: oneshot::Sender<Result<(), HermesError>>,
 ) {
     // With push on, the jobs that exist before the turn tell which ones it created (see
-    // `reminders`). Without the list, the turn just links nothing.
+    // `scheduled_tasks`). Without the list, the turn just links nothing.
     let jobs_before = match &push {
-        Some(_) => reminders::job_ids(&hermes).await.ok(),
+        Some(_) => scheduled_tasks::task_ids(&hermes).await.ok(),
         None => None,
     };
     let response = match hermes.chat_stream(&handle.session_id, &request).await {
@@ -291,7 +291,7 @@ async fn run_turn(
     if tracker.used_cron_tool
         && let Some(before) = jobs_before
     {
-        reminders::link_new_jobs(&hermes, push.db(), &session_id, &before).await;
+        scheduled_tasks::link_new_tasks(&hermes, push.db(), &session_id, &before).await;
     }
     if outcome == TurnOutcome::Completed {
         push.notify(&Notification::reply(&session_id)).await;
@@ -313,7 +313,7 @@ enum TurnOutcome {
 #[derive(Default)]
 struct OutcomeTracker {
     failed: bool,
-    /// The agent called a tool that manages cron jobs (`reminders::mentions_cron_tool`).
+    /// The agent called a tool that manages cron jobs (`scheduled_tasks::mentions_cron_tool`).
     used_cron_tool: bool,
 }
 
@@ -326,7 +326,8 @@ impl OutcomeTracker {
                 None
             }
             Some("tool.started") => {
-                if event_data(event).is_some_and(|data| reminders::mentions_cron_tool(&data)) {
+                if event_data(event).is_some_and(|data| scheduled_tasks::mentions_cron_tool(&data))
+                {
                     self.used_cron_tool = true;
                 }
                 None

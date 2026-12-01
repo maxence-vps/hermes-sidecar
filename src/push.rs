@@ -157,7 +157,7 @@ pub struct Push {
 }
 
 impl Push {
-    /// The sidecar's database, which also holds the reminder links.
+    /// The sidecar's database, which also holds the scheduled task links.
     pub(crate) fn db(&self) -> &SqlitePool {
         &self.db
     }

@@ -1,5 +1,6 @@
-//! Reminders delivered into the conversation that asked for them: a job created during a relayed
-//! turn is linked to that conversation, and its runs are delivered there by the cron watch.
+//! Runs delivered into the Conversation that asked for them: a one-off Scheduled Task created
+//! during a relayed turn is linked to that Conversation, and its Run is delivered there by the cron
+//! watch. A recurring task is never linked.
 
 use std::{
     collections::HashMap,
@@ -58,10 +59,10 @@ struct FakeHermes {
 
 impl FakeHermes {
     fn add_job(&self, id: &str, name: &str, prompt: &str) {
-        self.jobs
-            .lock()
-            .unwrap()
-            .push(json!({ "id": id, "name": name, "prompt": prompt, "state": "scheduled" }));
+        self.jobs.lock().unwrap().push(json!({
+            "id": id, "name": name, "prompt": prompt, "state": "scheduled",
+            "schedule": { "kind": "once" },
+        }));
     }
 
     /// A cron run of `prompt` that just ended with `reply`.
@@ -179,7 +180,7 @@ impl Setup {
     }
 
     async fn links(&self) -> Vec<(String, String)> {
-        sqlx::query_as("SELECT job_id, session_id FROM reminder_links ORDER BY job_id")
+        sqlx::query_as("SELECT job_id, session_id FROM task_conversations ORDER BY job_id")
             .fetch_all(&self.pool)
             .await
             .unwrap()
@@ -187,7 +188,7 @@ impl Setup {
 
     async fn link(&self, job_id: &str, session_id: &str) {
         sqlx::query(
-            "INSERT INTO reminder_links (job_id, session_id, linked_at) \
+            "INSERT INTO task_conversations (job_id, session_id, linked_at) \
              VALUES (?, ?, '2026-12-01T09:00:00Z')",
         )
         .bind(job_id)
@@ -279,8 +280,9 @@ async fn wait_for_links(setup: &Setup, count: usize) -> Vec<(String, String)> {
 async fn a_job_created_during_a_turn_is_linked_to_its_conversation() {
     let setup = setup().await;
     setup.hermes.add_job("old_job", "Old", "Something else");
-    *setup.hermes.job_to_create.lock().unwrap() =
-        Some(json!({ "id": "job_orl", "name": "Rappel ORL", "prompt": PROMPT }));
+    *setup.hermes.job_to_create.lock().unwrap() = Some(json!({
+        "id": "job_orl", "name": "Rappel ORL", "prompt": PROMPT, "schedule": { "kind": "once" },
+    }));
 
     send(
         &setup.app(),
@@ -293,6 +295,25 @@ async fn a_job_created_during_a_turn_is_linked_to_its_conversation() {
         wait_for_links(&setup, 1).await,
         [("job_orl".to_owned(), CONVERSATION.to_owned())]
     );
+}
+
+#[tokio::test]
+async fn a_recurring_task_is_not_linked() {
+    let setup = setup().await;
+    *setup.hermes.job_to_create.lock().unwrap() = Some(json!({
+        "id": "job_daily", "name": "Résumé du matin", "prompt": "Résume les issues ouvertes.",
+        "schedule": { "kind": "cron", "expr": "0 8 * * *" },
+    }));
+
+    send(
+        &setup.app(),
+        CONVERSATION,
+        "Tous les matins à 8h, résume-moi les issues",
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(setup.links().await.is_empty());
 }
 
 #[tokio::test]
@@ -327,7 +348,7 @@ async fn a_linked_run_is_delivered_into_its_conversation() {
     let (session, message) = &chats[0];
     assert_eq!(session, CONVERSATION);
     assert!(
-        message.starts_with("[SCHEDULED REMINDER: Rappel ORL]\n"),
+        message.starts_with("[SCHEDULED TASK: Rappel ORL]\n"),
         "{message}"
     );
     assert!(message.ends_with("Pierre, c'est l'heure d'appeler l'ORL."));
