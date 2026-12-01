@@ -1,3 +1,7 @@
 /target
+# The settings of an installation. `.env.example` lists them all.
 .env
 /sidecar.db*
+# APNs signing keys never go in the repository; the test key is a throwaway.
+*.p8
+!/tests/fixtures/apns_test_key.p8

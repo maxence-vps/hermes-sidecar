@@ -4,8 +4,13 @@
 [tools]
 rust = { version = "1.100.0", components = "rustfmt,clippy" }
 
+# The settings of this installation: `.env` (ignored by git), a copy of `.env.example`. Every task
+# sees them; the sidecar itself only reads its environment.
+[env]
+_.file = ".env"
+
 [tasks.run]
-description = "Run the sidecar locally (needs API_SERVER_KEY and HERMES_URL)"
+description = "Run the sidecar locally, with the settings of `.env` (see `.env.example`)"
 run = "cargo run"
 
 [tasks.test]

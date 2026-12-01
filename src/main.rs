@@ -1,4 +1,11 @@
-use hermes_sidecar::{AppState, Config, db, router};
+use std::sync::Arc;
+
+use hermes_sidecar::{
+    AppState, Config,
+    apns::ApnsSender,
+    cron_watch::{self, CronWatch},
+    db, router,
+};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -29,9 +36,43 @@ async fn main() {
         }
     };
 
+    let push_sender = config.apns.as_ref().map(|apns| {
+        let key = match std::fs::read_to_string(&apns.key_path) {
+            Ok(key) => key,
+            Err(error) => {
+                tracing::error!(%error, path = %apns.key_path.display(), "cannot read the APNs key");
+                std::process::exit(1);
+            }
+        };
+        match ApnsSender::new(apns, &key) {
+            Ok(sender) => {
+                tracing::info!(topic = %apns.topic, key_id = %apns.key_id, "push notifications enabled");
+                Arc::new(sender)
+            }
+            Err(error) => {
+                tracing::error!(%error, path = %apns.key_path.display(), "invalid APNs configuration");
+                std::process::exit(1);
+            }
+        }
+    });
+
     let bind_addr = config.bind_addr;
     let hermes_url = config.hermes_url.clone();
-    let app = router(AppState::new(config, db));
+    let state = match push_sender {
+        Some(sender) => AppState::with_push(config, db, sender),
+        None => AppState::new(config, db),
+    };
+    // Scheduled runs cannot reach the app through Hermes: notify them from here.
+    if let Some(push) = &state.push {
+        let watch = CronWatch::new(
+            state.hermes.clone(),
+            push.clone(),
+            state.db.clone(),
+            state.streams.clone(),
+        );
+        tokio::spawn(watch.run(cron_watch::POLL_INTERVAL));
+    }
+    let app = router(state);
 
     let listener = match TcpListener::bind(bind_addr).await {
         Ok(listener) => listener,

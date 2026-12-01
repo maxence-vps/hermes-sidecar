@@ -25,6 +25,27 @@ pub struct Config {
     pub files_dir: Option<PathBuf>,
     /// The sidecar's SQLite file (`DATABASE_PATH`), created on first start. Absolute.
     pub database_path: PathBuf,
+    /// Apple Push Notification service settings (`APNS_*`). Unset turns push notifications off:
+    /// the `/devices` routes answer 503 and finished turns notify nobody.
+    pub apns: Option<ApnsConfig>,
+}
+
+/// Names of the APNs variables, all required together.
+pub const APNS_VARIABLES: [&str; 4] =
+    ["APNS_KEY_PATH", "APNS_KEY_ID", "APNS_TEAM_ID", "APNS_TOPIC"];
+
+/// What the sidecar needs to send notifications through APNs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApnsConfig {
+    /// The `.p8` signing key downloaded from the Apple Developer portal (`APNS_KEY_PATH`).
+    /// Absolute. Read at startup, not here.
+    pub key_path: PathBuf,
+    /// Id of that key (`APNS_KEY_ID`), the `kid` of the provider token.
+    pub key_id: String,
+    /// Apple Developer team id (`APNS_TEAM_ID`), the `iss` of the provider token.
+    pub team_id: String,
+    /// The app's bundle id (`APNS_TOPIC`), sent as `apns-topic`.
+    pub topic: String,
 }
 
 // Keep the key out of logs and panic messages.
@@ -38,6 +59,7 @@ impl std::fmt::Debug for Config {
             .field("media_dir", &self.media_dir)
             .field("files_dir", &self.files_dir)
             .field("database_path", &self.database_path)
+            .field("apns", &self.apns)
             .finish()
     }
 }
@@ -60,6 +82,13 @@ pub enum ConfigError {
     InvalidFilesDir(String),
     #[error("DATABASE_PATH must be an absolute path, got {0:?}")]
     InvalidDatabasePath(String),
+    #[error(
+        "push notifications need all of APNS_KEY_PATH, APNS_KEY_ID, APNS_TEAM_ID and APNS_TOPIC, \
+         or none of them; missing: {}", .0.join(", ")
+    )]
+    IncompleteApns(Vec<&'static str>),
+    #[error("APNS_KEY_PATH must be an absolute path, got {0:?}")]
+    InvalidApnsKeyPath(String),
 }
 
 impl Config {
@@ -107,6 +136,8 @@ impl Config {
         }
         let database_path = PathBuf::from(database_path);
 
+        let apns = apns(&lookup)?;
+
         Ok(Self {
             api_key,
             hermes_url,
@@ -115,8 +146,42 @@ impl Config {
             media_dir,
             files_dir,
             database_path,
+            apns,
         })
     }
+}
+
+/// Reads the APNs settings: all four variables or none. Empty counts as unset.
+fn apns(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<ApnsConfig>, ConfigError> {
+    let values = APNS_VARIABLES.map(|name| {
+        lookup(name)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    });
+    if values.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let missing: Vec<&'static str> = APNS_VARIABLES
+        .iter()
+        .zip(&values)
+        .filter(|(_, value)| value.is_none())
+        .map(|(name, _)| *name)
+        .collect();
+    if !missing.is_empty() {
+        return Err(ConfigError::IncompleteApns(missing));
+    }
+    let [Some(key_path), Some(key_id), Some(team_id), Some(topic)] = values else {
+        unreachable!("every value is set");
+    };
+    if !PathBuf::from(&key_path).is_absolute() {
+        return Err(ConfigError::InvalidApnsKeyPath(key_path));
+    }
+    Ok(Some(ApnsConfig {
+        key_path: PathBuf::from(key_path),
+        key_id,
+        team_id,
+        topic,
+    }))
 }
 
 /// Reads an optional boolean. Unset or empty means `default`; any other unknown value is an error,
@@ -328,6 +393,109 @@ mod tests {
         assert_eq!(
             Config::from_lookup(lookup(&pairs)).unwrap_err(),
             ConfigError::InvalidDatabasePath("sidecar.db".to_owned())
+        );
+    }
+
+    const BASE: [(&str, &str); 3] = [
+        ("API_SERVER_KEY", "test-key"),
+        ("HERMES_URL", "http://hermes:8642"),
+        ("DATABASE_PATH", "/data/sidecar.db"),
+    ];
+    const APNS: [(&str, &str); 4] = [
+        ("APNS_KEY_PATH", "/apns/AuthKey.p8"),
+        ("APNS_KEY_ID", "ABC123DEFG"),
+        ("APNS_TEAM_ID", "TEAM123456"),
+        ("APNS_TOPIC", "dev.example.hermes"),
+    ];
+
+    #[test]
+    fn push_is_off_without_apns_variables() {
+        assert_eq!(Config::from_lookup(lookup(&BASE)).unwrap().apns, None);
+
+        // Empty counts as unset.
+        let mut pairs = BASE.to_vec();
+        pairs.extend(APNS.map(|(name, _)| (name, " ")));
+        assert_eq!(Config::from_lookup(lookup(&pairs)).unwrap().apns, None);
+    }
+
+    #[test]
+    fn reads_the_apns_variables() {
+        let mut pairs = BASE.to_vec();
+        pairs.extend(APNS);
+        let apns = Config::from_lookup(lookup(&pairs)).unwrap().apns.unwrap();
+        assert_eq!(
+            apns,
+            ApnsConfig {
+                key_path: PathBuf::from("/apns/AuthKey.p8"),
+                key_id: "ABC123DEFG".to_owned(),
+                team_id: "TEAM123456".to_owned(),
+                topic: "dev.example.hermes".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn refuses_a_partial_apns_config() {
+        let mut pairs = BASE.to_vec();
+        pairs.extend(&APNS[..2]);
+        pairs.push(("APNS_TOPIC", ""));
+        assert_eq!(
+            Config::from_lookup(lookup(&pairs)).unwrap_err(),
+            ConfigError::IncompleteApns(vec!["APNS_TEAM_ID", "APNS_TOPIC"])
+        );
+    }
+
+    #[test]
+    fn names_every_missing_apns_variable() {
+        for (set, _) in APNS {
+            let mut pairs = BASE.to_vec();
+            pairs.extend(APNS.iter().filter(|(name, _)| *name == set));
+            let missing: Vec<&str> = APNS_VARIABLES
+                .into_iter()
+                .filter(|name| *name != set)
+                .collect();
+            let error = Config::from_lookup(lookup(&pairs)).unwrap_err();
+            assert_eq!(error, ConfigError::IncompleteApns(missing.clone()), "{set}");
+            let message = error.to_string();
+            assert!(
+                message.ends_with(&format!("missing: {}", missing.join(", "))),
+                "{message}"
+            );
+        }
+
+        // A relative key path does not hide what is missing.
+        let mut pairs = BASE.to_vec();
+        pairs.push(("APNS_KEY_PATH", "AuthKey.p8"));
+        assert_eq!(
+            Config::from_lookup(lookup(&pairs)).unwrap_err(),
+            ConfigError::IncompleteApns(vec!["APNS_KEY_ID", "APNS_TEAM_ID", "APNS_TOPIC"])
+        );
+    }
+
+    #[test]
+    fn trims_the_apns_variables() {
+        let mut pairs = BASE.to_vec();
+        pairs.extend([
+            ("APNS_KEY_PATH", " /apns/AuthKey.p8\n"),
+            ("APNS_KEY_ID", "\tABC123DEFG "),
+            ("APNS_TEAM_ID", " TEAM123456"),
+            ("APNS_TOPIC", "dev.example.hermes\n"),
+        ]);
+        let apns = Config::from_lookup(lookup(&pairs)).unwrap().apns.unwrap();
+        assert_eq!(apns.key_path, PathBuf::from("/apns/AuthKey.p8"));
+        assert_eq!(apns.key_id, "ABC123DEFG");
+        assert_eq!(apns.team_id, "TEAM123456");
+        assert_eq!(apns.topic, "dev.example.hermes");
+    }
+
+    #[test]
+    fn requires_an_absolute_apns_key_path() {
+        let mut pairs = BASE.to_vec();
+        pairs.extend(&APNS[1..]);
+        pairs.push(("APNS_KEY_PATH", "AuthKey.p8"));
+        assert_eq!(
+            Config::from_lookup(lookup(&pairs)).unwrap_err(),
+            ConfigError::InvalidApnsKeyPath("AuthKey.p8".to_owned())
         );
     }
 

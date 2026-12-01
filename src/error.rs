@@ -61,6 +61,10 @@ pub enum AppError {
     StreamNotActive,
     #[error("the stream relay stopped before Hermes answered")]
     RelayFailed,
+    #[error("push notifications are not configured (the APNS_* variables are unset)")]
+    PushNotConfigured,
+    #[error("the device token must be 16 to 400 hex characters")]
+    InvalidDeviceToken,
 }
 
 /// Body of every error response.
@@ -119,6 +123,10 @@ impl IntoResponse for AppError {
             AppError::TurnAlreadyRunning => (StatusCode::CONFLICT, "turn_already_running"),
             AppError::StreamNotActive => (StatusCode::NOT_FOUND, "stream_not_active"),
             AppError::RelayFailed => (StatusCode::INTERNAL_SERVER_ERROR, "relay_failed"),
+            AppError::PushNotConfigured => (StatusCode::SERVICE_UNAVAILABLE, "push_not_configured"),
+            AppError::InvalidDeviceToken => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_device_token")
+            }
         };
         if status.is_server_error() {
             tracing::warn!(error = %self, "request failed");

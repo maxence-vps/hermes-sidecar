@@ -64,7 +64,15 @@ mod tests {
         assert!(path.exists());
         assert_eq!(
             tables(&pool).await,
-            ["project_conversations", "project_repositories", "projects"]
+            [
+                "devices",
+                "project_conversations",
+                "project_repositories",
+                "projects",
+                "seen_cron_sessions",
+                "sidecar_state",
+                "task_conversations"
+            ]
         );
         let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(&pool)
@@ -158,5 +166,30 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn devices_only_take_known_platforms_and_environments() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("sidecar.db")).await.unwrap();
+        let insert = |token: &'static str, platform: &'static str, environment: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO devices (token, platform, environment, created_at, updated_at) \
+                     VALUES (?, ?, ?, '2026-11-29T09:00:00Z', '2026-11-29T09:00:00Z')",
+                )
+                .bind(token)
+                .bind(platform)
+                .bind(environment)
+                .execute(&pool)
+                .await
+            }
+        };
+        insert("aa", "ios", "sandbox").await.unwrap();
+        insert("bb", "macos", "production").await.unwrap();
+        insert("aa", "ios", "production").await.unwrap_err();
+        insert("cc", "android", "sandbox").await.unwrap_err();
+        insert("dd", "ios", "development").await.unwrap_err();
     }
 }
