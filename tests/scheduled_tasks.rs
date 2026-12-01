@@ -57,6 +57,8 @@ struct FakeHermes {
     deleted: Mutex<Vec<String>>,
     /// Sessions whose deletion fails.
     undeletable: Mutex<Vec<String>>,
+    /// Answers a change with `{"ok": true}` instead of the job.
+    terse: Mutex<bool>,
 }
 
 impl FakeHermes {
@@ -135,6 +137,9 @@ fn set_paused(fake: &FakeHermes, id: &str, paused: bool) -> Response {
     };
     job["enabled"] = json!(!paused);
     job["state"] = json!(if paused { "paused" } else { "scheduled" });
+    if *fake.terse.lock().unwrap() {
+        return Json(json!({ "ok": true })).into_response();
+    }
     Json(json!({ "job": job.clone() })).into_response()
 }
 
@@ -877,6 +882,18 @@ async fn a_task_is_paused_and_resumed_with_its_runs() {
     let (status, task) = call(&app, "POST", "/scheduled-tasks/job_mail/resume", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(task["paused"], false);
+    assert_eq!(task["runs"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_change_is_answered_with_the_task_even_when_hermes_does_not_send_it_back() {
+    let setup = setup_with_runs().await;
+    *setup.hermes.terse.lock().unwrap() = true;
+    let app = setup.app();
+    let (status, task) = call(&app, "POST", "/scheduled-tasks/job_mail/pause", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(task["id"], "job_mail");
+    assert_eq!(task["paused"], true);
     assert_eq!(task["runs"].as_array().unwrap().len(), 2);
 }
 

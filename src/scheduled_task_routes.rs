@@ -333,9 +333,10 @@ async fn delete_scheduled_task(
 }
 
 /// How many sessions a listing asks Hermes for, and how many pages are read to find the forks
-/// of the Runs of a task being deleted.
-const SESSIONS_PAGE: usize = 100;
-const SESSIONS_MAX_PAGES: usize = 20;
+/// of the Runs of a task being deleted. The page is the size the cron watch and the app use: a
+/// larger one that Hermes cut short would make the next offset skip sessions.
+const SESSIONS_PAGE: usize = 50;
+const SESSIONS_MAX_PAGES: usize = 40;
 
 /// The sessions made by replying to these Runs (forks, and forks of forks), by Run. Best
 /// effort: when Hermes cannot be read, the Runs are deleted without them.
@@ -439,12 +440,15 @@ async fn task_of_answer(
         400 | 422 => return Err(AppError::ScheduledTaskRejected(refusal(&answer))),
         status => return Err(HermesError::Status(status).into()),
     }
-    let job = answer
-        .body
-        .as_ref()
-        .and_then(|body| body.get("job"))
-        .cloned()
-        .unwrap_or(json!(null));
+    let job = match answer.body.as_ref().and_then(|body| body.get("job")) {
+        Some(job) => job.clone(),
+        // The change is made; an answer without the job only means it must be read again.
+        None => scheduled_tasks::jobs(&state.hermes)
+            .await?
+            .into_iter()
+            .find(|job| job.get("id").and_then(Value::as_str) == Some(id))
+            .unwrap_or(json!(null)),
+    };
     let runs = task_runs::of_task(&state.db, id).await?;
     let mut by_task = HashMap::from([(id.to_owned(), runs.into_iter().map(Run::from).collect())]);
     recurring_task(&job, &mut by_task)

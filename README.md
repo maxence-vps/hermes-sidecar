@@ -203,7 +203,7 @@ The app also acts on a recurring task through the sidecar, which relays to Herme
 
 - `PATCH /scheduled-tasks/{id}` sends the given fields to `PATCH /api/jobs/{id}`. `schedule` is a string in the grammar Hermes takes when a task is created (`0 9 * * 1-5`, `every 2h`). When Hermes refuses a value (`400`), the sidecar answers `422 scheduled_task_rejected` with Hermes's message as it is.
 - `POST /scheduled-tasks/{id}/pause` and `/resume` call Hermes's own `POST /api/jobs/{id}/pause` and `/resume`: changing `enabled` with a `PATCH` would leave Hermes's pause markers inconsistent.
-- `DELETE /scheduled-tasks/{id}` deletes the task first (`DELETE /api/jobs/{id}`, so that no new Run starts), then each of its linked Runs with the sessions made by replying to it (its forks, found through `parent_session_id` in `GET /api/sessions`, 20 pages of 100 at most). It answers `{"runs_deleted": 2, "runs_not_deleted": 0}`; a Run Hermes could not delete stays as a conversation of its own. This cannot be undone.
+- `DELETE /scheduled-tasks/{id}` deletes the task first (`DELETE /api/jobs/{id}`, so that no new Run starts), then each of its linked Runs with the sessions made by replying to it (its forks, found through `parent_session_id` in `GET /api/sessions`, 40 pages of 50 at most). It answers `{"runs_deleted": 2, "runs_not_deleted": 0}`; a Run Hermes could not delete stays as a conversation of its own. This cannot be undone.
 - All of them answer `404 scheduled_task_not_found` for an id that is not a recurring task (a one-off task included), and `503 push_not_configured` without push notifications.
 
 ## Database
