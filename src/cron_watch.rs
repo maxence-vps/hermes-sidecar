@@ -1,4 +1,5 @@
 //! Watches the scheduled (cron) runs of Hermes and notifies the Devices when one wrote a message.
+//! It also records which recurring Scheduled Task each Run belongs to ([`crate::task_runs`]).
 //!
 //! Hermes cannot deliver a cron run to the app: the API is stateless, so `deliver: origin` and
 //! `deliver: local` both keep the output in a new session with the source `cron`. The sidecar polls
@@ -17,8 +18,9 @@ use sqlx::SqlitePool;
 use crate::{
     hermes::{HermesClient, HermesError, encode_path_segment},
     push::{Notification, Push},
-    scheduled_tasks,
+    scheduled_tasks::{self, Task},
     stream::{self, StreamRelay, iso8601_now, validate_session_id},
+    task_runs,
 };
 
 /// How often Hermes is asked for its cron sessions.
@@ -87,8 +89,10 @@ impl CronWatch {
     /// on does not send a notification for every old run.
     pub async fn poll(&self) -> Result<(), CronWatchError> {
         let baseline = !self.baseline_done().await?;
+        // Listed once per poll, and only when a new Run needs them.
+        let mut tasks: Option<Vec<Task>> = None;
         for page_index in 0..MAX_PAGES {
-            let page = self.cron_sessions(page_index * PAGE_SIZE).await?;
+            let page = cron_sessions(&self.hermes, page_index * PAGE_SIZE).await?;
             // A run that still goes on is looked at again once it ends.
             let ended: Vec<(CronSession, f64)> = page
                 .sessions
@@ -102,7 +106,13 @@ impl CronWatch {
                     continue;
                 }
                 new_runs += 1;
-                if baseline || session.end_reason.as_deref() != Some(COMPLETE) || is_old(ended_at) {
+                // The Runs that existed before the watch started are not linked either: their
+                // task may have changed since.
+                if baseline {
+                    continue;
+                }
+                self.link_to_task(&session, ended_at, &mut tasks).await;
+                if session.end_reason.as_deref() != Some(COMPLETE) || is_old(ended_at) {
                     continue;
                 }
                 let reply = self.last_reply(&session.id).await;
@@ -138,26 +148,50 @@ impl CronWatch {
         Ok(())
     }
 
-    /// One page of the cron sessions, most recently active first.
-    async fn cron_sessions(&self, offset: u32) -> Result<Page, CronWatchError> {
-        let answer = self
-            .hermes
-            .get(&format!(
-                "/api/sessions?source=cron&limit={PAGE_SIZE}&offset={offset}"
-            ))
-            .await?;
-        let body = answer.body.as_ref();
-        let data = body
-            .and_then(|body| body.get("data"))
-            .and_then(Value::as_array)
-            .ok_or(CronWatchError::UnexpectedBody)?;
-        Ok(Page {
-            sessions: data.iter().filter_map(CronSession::parse).collect(),
-            has_more: body
-                .and_then(|body| body.get("has_more"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        })
+    /// Records which recurring Scheduled Task the Run `session` belongs to, now that it just
+    /// ended and its first message and title still match the task. A Run that matches no task,
+    /// or a one-off task, is left alone. Problems are logged: the Run is still notified.
+    async fn link_to_task(
+        &self,
+        session: &CronSession,
+        ended_at: f64,
+        tasks: &mut Option<Vec<Task>>,
+    ) {
+        if tasks.is_none() {
+            match scheduled_tasks::tasks(&self.hermes).await {
+                Ok(listed) => *tasks = Some(listed),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot list the scheduled tasks to link a run");
+                    // Not asked again for the other Runs of this poll.
+                    *tasks = Some(Vec::new());
+                }
+            }
+        }
+        let tasks = tasks.as_deref().unwrap_or_default();
+        if !tasks.iter().any(|task| !task.one_off) {
+            return;
+        }
+        let Some(first) = self.first_user_message(&session.id).await else {
+            return;
+        };
+        let Some(task) = scheduled_tasks::recognise(tasks, &first, session.title.as_deref()) else {
+            return;
+        };
+        if task.one_off {
+            return;
+        }
+        let linked = task_runs::link(
+            &self.db,
+            &session.id,
+            &task.id,
+            ended_at,
+            session.end_reason.as_deref(),
+        )
+        .await;
+        match linked {
+            Ok(()) => tracing::info!(task_id = %task.id, "run linked to its scheduled task"),
+            Err(error) => tracing::warn!(%error, "cannot link a run to its scheduled task"),
+        }
     }
 
     /// Delivers the reply of run `run_id` into the conversation linked to its job, if any: starts a
@@ -330,6 +364,43 @@ pub enum CronWatchError {
     Database(#[from] sqlx::Error),
 }
 
+/// One page of the cron sessions of Hermes, most recently active first.
+async fn cron_sessions(hermes: &HermesClient, offset: u32) -> Result<Page, CronWatchError> {
+    let answer = hermes
+        .get(&format!(
+            "/api/sessions?source=cron&limit={PAGE_SIZE}&offset={offset}"
+        ))
+        .await?;
+    let body = answer.body.as_ref();
+    let data = body
+        .and_then(|body| body.get("data"))
+        .and_then(Value::as_array)
+        .ok_or(CronWatchError::UnexpectedBody)?;
+    Ok(Page {
+        sessions: data.iter().filter_map(CronSession::parse).collect(),
+        has_more: body
+            .and_then(|body| body.get("has_more"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// The ids of the cron sessions Hermes has, and whether that is all of them: past
+/// [`MAX_PAGES`] pages the list is cut, and a session missing from it may still exist.
+pub(crate) async fn cron_session_ids(
+    hermes: &HermesClient,
+) -> Result<(HashSet<String>, bool), CronWatchError> {
+    let mut ids = HashSet::new();
+    for page_index in 0..MAX_PAGES {
+        let page = cron_sessions(hermes, page_index * PAGE_SIZE).await?;
+        ids.extend(page.sessions.into_iter().map(|session| session.id));
+        if !page.has_more {
+            return Ok((ids, true));
+        }
+    }
+    Ok((ids, false))
+}
+
 /// A page of `GET /api/sessions`.
 struct Page {
     sessions: Vec<CronSession>,
@@ -340,6 +411,8 @@ struct Page {
 /// The fields of a Hermes session that the watch reads.
 struct CronSession {
     id: String,
+    /// `<task name> · <date>`, set by Hermes when the run ends.
+    title: Option<String>,
     /// Unix time in seconds, `None` while the run goes on.
     ended_at: Option<f64>,
     end_reason: Option<String>,
@@ -356,6 +429,7 @@ impl CronSession {
         validate_session_id(id).ok()?;
         Some(Self {
             id: id.to_owned(),
+            title: row.get("title").and_then(Value::as_str).map(str::to_owned),
             ended_at: row.get("ended_at").and_then(Value::as_f64),
             end_reason: row
                 .get("end_reason")

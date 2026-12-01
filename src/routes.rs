@@ -21,7 +21,7 @@ use crate::{
     auth::require_api_key,
     devices, docs,
     error::{AppError, ErrorBody},
-    files, media, projects, sessions,
+    files, media, projects, scheduled_task_routes, sessions,
     state::AppState,
     stream,
 };
@@ -42,6 +42,7 @@ pub const BEARER_SCHEME: &str = "bearer";
         (name = "devices", description = "Devices that get a push notification when the agent has replied"),
         (name = "files", description = "Download files from the configured workspace root directory"),
         (name = "projects", description = "Projects group Conversations (Hermes sessions) and git Repositories"),
+        (name = "scheduled tasks", description = "Recurring Scheduled Tasks (Hermes cron jobs) and their Runs"),
         (name = "sessions", description = "Hermes sessions (Conversations), proxied with their side effects on projects"),
         (name = "streams", description = "Agent turns relayed from Hermes, which go on when the client disconnects"),
     )
@@ -71,6 +72,7 @@ pub fn router(state: AppState) -> Router {
         .merge(devices::router())
         .merge(files::router())
         .merge(projects::router())
+        .merge(scheduled_task_routes::router())
         .merge(sessions::router())
         .merge(stream::router())
         .route_layer(middleware::from_fn_with_state(

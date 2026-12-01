@@ -23,6 +23,13 @@ Several people run this sidecar with different setups (plain Docker, Dokploy, wi
 - **New outbound calls**: `api.push.apple.com` and `api.sandbox.push.apple.com` on port 443 (TLS roots are built into the binary: the image needs no CA bundle), and on Hermes `GET /api/jobs` before each relayed turn, `GET /api/sessions?source=cron` every 60 s, and `DELETE /api/sessions/{id}` on a Run just delivered into its Conversation.
 - **The build needs a C compiler** (`aws-lc-sys`, for TLS), as SQLite already did.
 
+## What changed with the Scheduled Tasks section (2026-12), for whoever updates an instance
+
+- **Without the four `APNS_*` variables, nothing changes**: `/scheduled-tasks` answers `503`, and the sidecar makes no new call to Hermes.
+- **Migration `0006` runs at startup and cannot be undone**: back up the SQLite file (and its `-wal` / `-shm`) before the first start of this version.
+- **Only new Runs are grouped**: the Runs of a recurring Scheduled Task are linked to it when the sidecar first sees them end. Those that existed before this version stay conversations of their own.
+- **New calls to Hermes** (with push on): for each Run that just ended, `GET /api/jobs` (once per poll) and the Run's first messages; on each `GET /scheduled-tasks`, `GET /api/jobs` and, when Runs are linked, `GET /api/sessions?source=cron`.
+
 ## Commands
 
 ```sh

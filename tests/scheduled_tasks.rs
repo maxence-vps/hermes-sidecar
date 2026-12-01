@@ -440,3 +440,266 @@ async fn a_silent_linked_run_delivers_nothing() {
     assert!(setup.hermes.chats.lock().unwrap().is_empty());
     assert!(setup.notifications(0).await.is_empty());
 }
+
+// Runs of recurring Scheduled Tasks, linked to their task and listed by `GET /scheduled-tasks`.
+
+const MAIL_PROMPT: &str = "Summarise the unread mail in five points.";
+
+impl FakeHermes {
+    fn add_recurring_job(&self, id: &str, name: &str, prompt: &str) {
+        self.jobs.lock().unwrap().push(json!({
+            "id": id, "name": name, "prompt": prompt, "state": "scheduled", "enabled": true,
+            "schedule": { "kind": "cron", "expr": "0 8 * * *", "display": "0 8 * * *" },
+            "schedule_display": "0 8 * * *", "next_run_at": "2026-12-02T08:00:00+00:00",
+        }));
+    }
+
+    /// A Run of the task `name` (its title, as Hermes sets it) with `prompt`, that just ended.
+    fn add_titled_run(&self, id: &str, name: &str, prompt: &str) {
+        self.add_run(id, prompt, "Here is the result.");
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions[0]["title"] = json!(format!("{name} · Dec 01 08:00"));
+    }
+
+    fn change_job(&self, id: &str, name: &str, prompt: &str) {
+        for job in self.jobs.lock().unwrap().iter_mut() {
+            if job["id"] == id {
+                job["name"] = json!(name);
+                job["prompt"] = json!(prompt);
+            }
+        }
+    }
+}
+
+/// `GET path` on the sidecar, with the key.
+async fn get_json(app: &Router, path: &str) -> (StatusCode, Value) {
+    let request = Request::get(path)
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// The ids of the Runs of each task in the answer of `GET /scheduled-tasks`, by task id.
+fn runs_by_task(tasks: &Value) -> Vec<(String, Vec<String>)> {
+    tasks
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| {
+            let runs = task["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|run| run["conversation_id"].as_str().unwrap().to_owned())
+                .collect();
+            (task["id"].as_str().unwrap().to_owned(), runs)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_runs_of_a_recurring_task_are_listed_under_it() {
+    let setup = setup().await;
+    setup.hermes.add_job("job_orl", "Rappel ORL", PROMPT);
+    setup
+        .hermes
+        .add_recurring_job("job_mail", "Morning mail", MAIL_PROMPT);
+    let watch = setup.watch();
+    watch.poll().await.unwrap();
+
+    setup
+        .hermes
+        .add_titled_run("run_1", "Morning mail", MAIL_PROMPT);
+    watch.poll().await.unwrap();
+    setup
+        .hermes
+        .add_titled_run("run_2", "Morning mail", MAIL_PROMPT);
+    watch.poll().await.unwrap();
+
+    let (status, tasks) = get_json(&setup.app(), "/scheduled-tasks").await;
+    assert_eq!(status, StatusCode::OK);
+    // The one-off task is not listed.
+    assert_eq!(tasks.as_array().unwrap().len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task["id"], "job_mail");
+    assert_eq!(task["name"], "Morning mail");
+    assert_eq!(task["prompt"], MAIL_PROMPT);
+    assert_eq!(task["schedule"]["kind"], "cron");
+    assert_eq!(task["schedule"]["expr"], "0 8 * * *");
+    assert_eq!(task["paused"], false);
+    assert_eq!(task["next_run_at"], "2026-12-02T08:00:00+00:00");
+    let runs = task["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["outcome"], "replied");
+    assert!(runs[0]["ended_at"].as_str().unwrap().ends_with('Z'));
+    let mut ids: Vec<&str> = runs
+        .iter()
+        .map(|r| r["conversation_id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["run_1", "run_2"]);
+    // No text of a message in the answer.
+    assert!(!tasks.to_string().contains("Here is the result."));
+}
+
+#[tokio::test]
+async fn runs_stay_under_their_task_when_it_is_renamed_and_its_prompt_changes() {
+    let setup = setup().await;
+    setup
+        .hermes
+        .add_recurring_job("job_mail", "Morning mail", MAIL_PROMPT);
+    let watch = setup.watch();
+    watch.poll().await.unwrap();
+    setup
+        .hermes
+        .add_titled_run("run_1", "Morning mail", MAIL_PROMPT);
+    watch.poll().await.unwrap();
+
+    setup.hermes.change_job(
+        "job_mail",
+        "Mail digest",
+        "Summarise the mail in three points.",
+    );
+    setup.hermes.add_titled_run(
+        "run_2",
+        "Mail digest",
+        "Summarise the mail in three points.",
+    );
+    watch.poll().await.unwrap();
+
+    let (_, tasks) = get_json(&setup.app(), "/scheduled-tasks").await;
+    assert_eq!(tasks[0]["name"], "Mail digest");
+    let mut runs = runs_by_task(&tasks).remove(0).1;
+    runs.sort_unstable();
+    assert_eq!(runs, ["run_1", "run_2"]);
+}
+
+#[tokio::test]
+async fn two_tasks_with_the_same_prompt_are_told_apart_by_their_name() {
+    let setup = setup().await;
+    setup
+        .hermes
+        .add_recurring_job("job_am", "Report 8:00", "Write the report.");
+    setup
+        .hermes
+        .add_recurring_job("job_pm", "Report 18:00", "Write the report.");
+    let watch = setup.watch();
+    watch.poll().await.unwrap();
+    setup
+        .hermes
+        .add_titled_run("run_am", "Report 8:00", "Write the report.");
+    setup
+        .hermes
+        .add_titled_run("run_pm", "Report 18:00", "Write the report.");
+    // A Run without a title cannot be told apart: it belongs to no task.
+    setup
+        .hermes
+        .add_run("run_unknown", "Write the report.", "Done.");
+    watch.poll().await.unwrap();
+
+    let (_, tasks) = get_json(&setup.app(), "/scheduled-tasks").await;
+    assert_eq!(
+        runs_by_task(&tasks),
+        [
+            ("job_pm".to_owned(), vec!["run_pm".to_owned()]),
+            ("job_am".to_owned(), vec!["run_am".to_owned()]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_run_made_before_the_watch_started_is_under_no_task() {
+    let setup = setup().await;
+    setup
+        .hermes
+        .add_recurring_job("job_mail", "Morning mail", MAIL_PROMPT);
+    setup
+        .hermes
+        .add_titled_run("run_old", "Morning mail", MAIL_PROMPT);
+    let watch = setup.watch();
+    watch.poll().await.unwrap();
+    watch.poll().await.unwrap();
+
+    let (_, tasks) = get_json(&setup.app(), "/scheduled-tasks").await;
+    assert_eq!(runs_by_task(&tasks), [("job_mail".to_owned(), vec![])]);
+}
+
+#[tokio::test]
+async fn runs_and_tasks_that_no_longer_exist_are_forgotten() {
+    let setup = setup().await;
+    setup
+        .hermes
+        .add_recurring_job("job_mail", "Morning mail", MAIL_PROMPT);
+    setup
+        .hermes
+        .add_recurring_job("job_gone", "Gone", "Do something else.");
+    let watch = setup.watch();
+    watch.poll().await.unwrap();
+    setup
+        .hermes
+        .add_titled_run("run_1", "Morning mail", MAIL_PROMPT);
+    setup
+        .hermes
+        .add_titled_run("run_2", "Morning mail", MAIL_PROMPT);
+    setup
+        .hermes
+        .add_titled_run("run_gone", "Gone", "Do something else.");
+    watch.poll().await.unwrap();
+
+    // The user deleted a Run from the app, and a task from the chat.
+    setup
+        .hermes
+        .sessions
+        .lock()
+        .unwrap()
+        .retain(|s| s["id"] != "run_1");
+    setup
+        .hermes
+        .jobs
+        .lock()
+        .unwrap()
+        .retain(|job| job["id"] != "job_gone");
+
+    let (_, tasks) = get_json(&setup.app(), "/scheduled-tasks").await;
+    assert_eq!(
+        runs_by_task(&tasks),
+        [("job_mail".to_owned(), vec!["run_2".to_owned()])]
+    );
+    let left: Vec<String> = sqlx::query_scalar("SELECT session_id FROM task_runs")
+        .fetch_all(&setup.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, ["run_2"]);
+}
+
+#[tokio::test]
+async fn a_paused_task_is_listed_as_paused() {
+    let setup = setup().await;
+    setup
+        .hermes
+        .add_recurring_job("job_mail", "Morning mail", MAIL_PROMPT);
+    {
+        let mut jobs = setup.hermes.jobs.lock().unwrap();
+        jobs[0]["state"] = json!("paused");
+        jobs[0]["enabled"] = json!(false);
+    }
+    let (_, tasks) = get_json(&setup.app(), "/scheduled-tasks").await;
+    assert_eq!(tasks[0]["paused"], true);
+    assert_eq!(tasks[0]["next_run_at"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_scheduled_tasks_need_push_to_be_configured() {
+    let setup = setup().await;
+    let app = router(AppState::new(setup.config.clone(), setup.pool.clone()));
+    let (status, body) = get_json(&app, "/scheduled-tasks").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "push_not_configured");
+}

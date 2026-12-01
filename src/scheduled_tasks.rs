@@ -90,16 +90,67 @@ impl Task {
     }
 }
 
-/// The Scheduled Tasks of Hermes, disabled ones included (a one-off task is disabled once it ran).
-pub async fn tasks(hermes: &HermesClient) -> Result<Vec<Task>, HermesError> {
+/// The cron jobs of Hermes as it lists them, disabled ones included (a one-off task is disabled
+/// once it ran, a paused one while it is paused).
+pub async fn jobs(hermes: &HermesClient) -> Result<Vec<Value>, HermesError> {
     let answer = hermes.get("/api/jobs?include_disabled=true").await?;
     Ok(answer
         .body
         .as_ref()
         .and_then(|body| body.get("jobs"))
         .and_then(Value::as_array)
-        .map(|jobs| jobs.iter().filter_map(Task::parse).collect())
+        .cloned()
         .unwrap_or_default())
+}
+
+/// The Scheduled Tasks of Hermes, disabled ones included.
+pub async fn tasks(hermes: &HermesClient) -> Result<Vec<Task>, HermesError> {
+    Ok(jobs(hermes).await?.iter().filter_map(Task::parse).collect())
+}
+
+/// How many characters of a task's name Hermes puts in the title of its Runs
+/// (`<name> · <date>`).
+const TITLE_NAME_LENGTH: usize = 60;
+
+/// The task a Run belongs to, from the two things its session keeps of it: the task's prompt in
+/// its first user message (after Hermes's cron instructions) and the task's name in its title.
+/// The prompt decides; when several tasks carry it, the name does. `None` when nothing singles
+/// one task out: a Run is better left alone than given to the wrong task.
+///
+/// Both change when the task is modified, so this is only right for a Run that just ended: the
+/// caller records the answer (see [`crate::task_runs`]).
+pub fn recognise<'a>(
+    tasks: &'a [Task],
+    first_message: &str,
+    title: Option<&str>,
+) -> Option<&'a Task> {
+    let by_prompt: Vec<&Task> = tasks
+        .iter()
+        .filter(|task| {
+            let prompt = task.prompt.trim();
+            !prompt.is_empty() && first_message.contains(prompt)
+        })
+        .collect();
+    if let [task] = by_prompt[..] {
+        return Some(task);
+    }
+    let title = title?;
+    // The date follows the last separator: a name may hold one too.
+    let named = title
+        .rsplit_once(" · ")
+        .map_or(title, |(name, _)| name)
+        .trim();
+    let by_name: Vec<&Task> = by_prompt
+        .into_iter()
+        .filter(|task| {
+            let name: String = task.name.chars().take(TITLE_NAME_LENGTH).collect();
+            name.trim() == named
+        })
+        .collect();
+    match by_name[..] {
+        [task] => Some(task),
+        _ => None,
+    }
 }
 
 /// The ids of the Scheduled Tasks of Hermes.
@@ -252,6 +303,75 @@ mod tests {
         ] {
             assert!(!mentions_cron_tool(&data), "{data}");
         }
+    }
+
+    fn task(id: &str, name: &str, prompt: &str) -> Task {
+        Task {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            prompt: prompt.to_owned(),
+            one_off: false,
+        }
+    }
+
+    #[test]
+    fn a_run_is_recognised_by_its_prompt_then_by_its_name() {
+        let tasks = [
+            task("mail", "Morning mail", "Summarise my mail."),
+            task("am", "Report 8:00", "Write the report."),
+            task("pm", "Report 18:00", "Write the report."),
+            task("empty", "Empty", "  "),
+        ];
+        let first =
+            |prompt: &str| format!("[IMPORTANT: You are running as a cron job.]\n\n{prompt}");
+        let id = |message: &str, title: Option<&str>| {
+            recognise(&tasks, message, title).map(|task| task.id.as_str())
+        };
+
+        assert_eq!(id(&first("Summarise my mail."), None), Some("mail"));
+        // The prompt alone decides when it singles a task out, whatever the title says.
+        assert_eq!(
+            id(&first("Summarise my mail."), Some("Other · Dec 01 08:00")),
+            Some("mail")
+        );
+        assert_eq!(
+            id(
+                &first("Write the report."),
+                Some("Report 18:00 · Dec 01 18:00")
+            ),
+            Some("pm")
+        );
+        assert_eq!(
+            id(
+                &first("Write the report."),
+                Some("Report 8:00 · Dec 01 08:00")
+            ),
+            Some("am")
+        );
+        // Same prompt and no name to tell them apart: no task rather than the wrong one.
+        assert_eq!(id(&first("Write the report."), None), None);
+        assert_eq!(
+            id(&first("Write the report."), Some("Renamed · Dec 01 08:00")),
+            None
+        );
+        assert_eq!(
+            id(
+                &first("Something else."),
+                Some("Morning mail · Dec 01 08:00")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_long_name_is_matched_on_what_hermes_keeps_of_it() {
+        let long = "x".repeat(80);
+        let tasks = [task("a", &long, "Same."), task("b", "Short", "Same.")];
+        let title = format!("{} · Dec 01 08:00", "x".repeat(60));
+        assert_eq!(
+            recognise(&tasks, "Same.", Some(&title)).map(|t| t.id.as_str()),
+            Some("a")
+        );
     }
 
     #[test]

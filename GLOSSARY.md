@@ -15,8 +15,8 @@ _Avoid_: run, interaction
 **Device**: An iPhone, iPad or Mac on which the app turned notifications on, known by its APNs device token. Every Device gets a notification when a **Turn** relayed by the sidecar completes or a **Run** ends with a message.
 _Avoid_: client, installation, subscriber
 
-**Scheduled Task**: Work the agent does on a schedule, owned by Hermes (a Hermes cron job), such as a reminder or a daily report. It is either **one-off** (it runs once) or **recurring**. A one-off Scheduled Task created during a **Turn** belongs to that **Conversation**; a recurring one belongs to none.
+**Scheduled Task**: Work the agent does on a schedule, owned by Hermes (a Hermes cron job), such as a reminder or a daily report. It is either **one-off** (it runs once) or **recurring**. A one-off Scheduled Task created during a **Turn** belongs to that **Conversation**; a recurring one belongs to none. A recurring Scheduled Task can be **paused**: it keeps its **Runs** and makes no new one until it is resumed.
 _Avoid_: cron, job, reminder (a reminder is one kind of Scheduled Task)
 
-**Run**: One execution of a **Scheduled Task**, which may end with a message for the user. The Run of a Scheduled Task that belongs to a **Conversation** is delivered into that Conversation; any other Run stays in a Conversation of its own.
+**Run**: One execution of a **Scheduled Task**, which may end with a message for the user. The Run of a Scheduled Task that belongs to a **Conversation** is delivered into that Conversation. The Runs of a recurring Scheduled Task are grouped under it. Any other Run stays in a Conversation of its own.
 _Avoid_: execution, fire, cron session
