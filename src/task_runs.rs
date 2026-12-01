@@ -54,6 +54,17 @@ pub async fn all(db: &SqlitePool) -> Result<Vec<TaskRun>, sqlx::Error> {
     .await
 }
 
+/// The linked Runs of the task `job_id`, most recent first.
+pub async fn of_task(db: &SqlitePool, job_id: &str) -> Result<Vec<TaskRun>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT session_id, job_id, ended_at, end_reason FROM task_runs \
+         WHERE job_id = ? ORDER BY ended_at DESC",
+    )
+    .bind(job_id)
+    .fetch_all(db)
+    .await
+}
+
 /// Forgets the links of these Runs (their sessions no longer exist).
 pub async fn forget_runs(db: &SqlitePool, session_ids: &[&str]) -> Result<(), sqlx::Error> {
     if session_ids.is_empty() {

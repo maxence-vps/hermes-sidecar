@@ -65,6 +65,11 @@ pub enum AppError {
     PushNotConfigured,
     #[error("the device token must be 16 to 400 hex characters")]
     InvalidDeviceToken,
+    #[error("no recurring scheduled task with this id")]
+    ScheduledTaskNotFound,
+    /// Hermes's own message, passed on as it is.
+    #[error("{0}")]
+    ScheduledTaskRejected(String),
 }
 
 /// Body of every error response.
@@ -126,6 +131,10 @@ impl IntoResponse for AppError {
             AppError::PushNotConfigured => (StatusCode::SERVICE_UNAVAILABLE, "push_not_configured"),
             AppError::InvalidDeviceToken => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_device_token")
+            }
+            AppError::ScheduledTaskNotFound => (StatusCode::NOT_FOUND, "scheduled_task_not_found"),
+            AppError::ScheduledTaskRejected(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "scheduled_task_rejected")
             }
         };
         if status.is_server_error() {

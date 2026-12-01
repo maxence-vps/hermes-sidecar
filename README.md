@@ -62,6 +62,10 @@ Every setting comes from the environment, and nothing specific to an installatio
 | `PUT` | `/devices/{token}` | yes | Registers a device for push notifications from `{"platform", "environment"}`. `204`. See [Push notifications](#push-notifications). |
 | `DELETE` | `/devices/{token}` | yes | Unregisters a device, also when unknown. `204`. |
 | `GET` | `/scheduled-tasks` | yes | The recurring Scheduled Tasks, each with its Runs. `503` without push notifications. See [Recurring Scheduled Tasks](#recurring-scheduled-tasks). |
+| `PATCH` | `/scheduled-tasks/{id}` | yes | Changes a recurring task from `{"name", "prompt", "schedule"}` (any subset). `422 scheduled_task_rejected` with Hermes's message when it refuses. |
+| `POST` | `/scheduled-tasks/{id}/pause` | yes | Pauses a recurring task. |
+| `POST` | `/scheduled-tasks/{id}/resume` | yes | Resumes a paused task. |
+| `DELETE` | `/scheduled-tasks/{id}` | yes | Deletes a recurring task and its Runs. `{runs_deleted, runs_not_deleted}`. |
 | `GET` | `/openapi.json` | no | OpenAPI spec. Only when `API_DOCS_ENABLED=true`. |
 | `GET` | `/docs` | no | [Scalar](https://scalar.com) API reference. Only when `API_DOCS_ENABLED=true`. |
 
@@ -194,6 +198,13 @@ The Runs of a recurring Scheduled Task stay in sessions of their own, and Hermes
 - `runs` are most recent first; `outcome` is `replied` (the Run ended with a message, `end_reason` `cron_complete`) or `no_reply`. The messages of a Run are read from Hermes, in its session: the sidecar keeps none.
 - Each call reads `GET /api/jobs?include_disabled=true` and, when there are links, the cron sessions (`GET /api/sessions?source=cron`, 10 pages of 50 at most) to drop the links of the Runs and tasks that no longer exist.
 - Without the `APNS_*` variables the watch does not run, and the route answers `503 push_not_configured`.
+
+The app also acts on a recurring task through the sidecar, which relays to Hermes and answers with the task as it is now (same shape as above, with its Runs):
+
+- `PATCH /scheduled-tasks/{id}` sends the given fields to `PATCH /api/jobs/{id}`. `schedule` is a string in the grammar Hermes takes when a task is created (`0 9 * * 1-5`, `every 2h`). When Hermes refuses a value (`400`), the sidecar answers `422 scheduled_task_rejected` with Hermes's message as it is.
+- `POST /scheduled-tasks/{id}/pause` and `/resume` call Hermes's own `POST /api/jobs/{id}/pause` and `/resume`: changing `enabled` with a `PATCH` would leave Hermes's pause markers inconsistent.
+- `DELETE /scheduled-tasks/{id}` deletes the task first (`DELETE /api/jobs/{id}`, so that no new Run starts), then each of its linked Runs with the sessions made by replying to it (its forks, found through `parent_session_id` in `GET /api/sessions`, 40 pages of 50 at most). It answers `{"runs_deleted": 2, "runs_not_deleted": 0}`; a Run Hermes could not delete stays as a conversation of its own. This cannot be undone.
+- All of them answer `404 scheduled_task_not_found` for an id that is not a recurring task (a one-off task included), and `503 push_not_configured` without push notifications.
 
 ## Database
 

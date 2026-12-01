@@ -28,6 +28,7 @@ Several people run this sidecar with different setups (plain Docker, Dokploy, wi
 - **Without the four `APNS_*` variables, nothing changes**: `/scheduled-tasks` answers `503`, and the sidecar makes no new call to Hermes.
 - **Migration `0006` runs at startup and cannot be undone**: back up the SQLite file (and its `-wal` / `-shm`) before the first start of this version.
 - **Only new Runs are grouped**: the Runs of a recurring Scheduled Task are linked to it when the sidecar first sees them end. Those that existed before this version stay conversations of their own.
+- **The sidecar now changes and deletes Scheduled Tasks**, when the app asks: `PATCH /api/jobs/{id}`, `POST /api/jobs/{id}/pause` and `/resume`, `DELETE /api/jobs/{id}`, and, for a deleted task, `DELETE /api/sessions/{id}` on each of its Runs and of the conversations made by replying to them. Until now it only deleted a Run it had just delivered.
 - **New calls to Hermes** (with push on): for each Run that just ended, `GET /api/jobs` (once per poll) and the Run's first messages; on each `GET /scheduled-tasks`, `GET /api/jobs` and, when Runs are linked, `GET /api/sessions?source=cron`.
 
 ## Commands
