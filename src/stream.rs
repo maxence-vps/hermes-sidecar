@@ -530,8 +530,11 @@ pub(crate) fn iso8601_now() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = SystemTime::now();
     let duration = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = duration.as_secs();
+    iso8601(duration.as_secs())
+}
 
+/// Formats a Unix time in seconds as an ISO 8601 / RFC 3339 string, in UTC.
+pub(crate) fn iso8601(secs: u64) -> String {
     let days = (secs / 86400) as i64;
     let time_secs = (secs % 86400) as u32;
     let hours = time_secs / 3600;

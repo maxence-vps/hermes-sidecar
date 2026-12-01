@@ -61,6 +61,7 @@ Every setting comes from the environment, and nothing specific to an installatio
 | `DELETE` | `/projects/{id}/conversations/{conversation_id}` | yes | Takes a conversation out of a project. `204`. |
 | `PUT` | `/devices/{token}` | yes | Registers a device for push notifications from `{"platform", "environment"}`. `204`. See [Push notifications](#push-notifications). |
 | `DELETE` | `/devices/{token}` | yes | Unregisters a device, also when unknown. `204`. |
+| `GET` | `/scheduled-tasks` | yes | The recurring Scheduled Tasks, each with its Runs. `503` without push notifications. See [Recurring Scheduled Tasks](#recurring-scheduled-tasks). |
 | `GET` | `/openapi.json` | no | OpenAPI spec. Only when `API_DOCS_ENABLED=true`. |
 | `GET` | `/docs` | no | [Scalar](https://scalar.com) API reference. Only when `API_DOCS_ENABLED=true`. |
 
@@ -167,6 +168,32 @@ Hermes keeps no origin for a Scheduled Task created from an API session, so a re
 - Before each relayed turn it reads `GET /api/jobs?include_disabled=true`. If the turn called the `cronjob` tool, the **one-off** tasks (`schedule.kind` is `once`) that appeared during the turn are linked to that Conversation (table `task_conversations`). A recurring task is never linked: its Runs would flood the Conversation.
 - When a Run ends with a reply, the cron watch looks for its task: the Run's first message holds the task's prompt after Hermes's cron instructions. For a linked task, it starts a relayed turn in the Conversation with a message starting with `[SCHEDULED TASK: <task name>]` and holding the Run's reply, so the agent gives the result there, in context; the end of that turn sends the usual "New reply" notification. The Run's own session is then deleted.
 - When the Conversation cannot take the turn (deleted, Hermes down), the Run stays and is notified as before. A link to a task Hermes no longer has is dropped. Tasks created outside a relayed turn are not linked.
+
+#### Recurring Scheduled Tasks
+
+The Runs of a recurring Scheduled Task stay in sessions of their own, and Hermes keeps no link from a Run's session to its task: only the task's prompt (first message) and name (title) as they were when the Run started. So the cron watch records the link when it first sees a Run that ended (table `task_runs`, see `docs/adr/0004-runs-linked-to-their-task-when-first-seen.md`): the task whose prompt is in the Run's first message; if several tasks carry it, the one whose name is in the Run's title; otherwise none. The link then holds when the task is renamed or its prompt changes. Runs that existed before this was installed are not linked.
+
+`GET /scheduled-tasks` lists the recurring tasks (`schedule.kind` other than `once`, not `completed`), sorted by name:
+
+```json
+[
+  {
+    "id": "a1b2c3d4e5f6",
+    "name": "Morning mail summary",
+    "prompt": "Summarise the unread mail in five points.",
+    "schedule": { "kind": "cron", "expr": "0 8 * * *", "minutes": null, "display": "0 8 * * *" },
+    "paused": false,
+    "next_run_at": "2026-12-02T08:00:00+01:00",
+    "runs": [
+      { "conversation_id": "local-…", "ended_at": "2026-12-01T07:00:42Z", "outcome": "replied" }
+    ]
+  }
+]
+```
+
+- `runs` are most recent first; `outcome` is `replied` (the Run ended with a message, `end_reason` `cron_complete`) or `no_reply`. The messages of a Run are read from Hermes, in its session: the sidecar keeps none.
+- Each call reads `GET /api/jobs?include_disabled=true` and, when there are links, the cron sessions (`GET /api/sessions?source=cron`, 10 pages of 50 at most) to drop the links of the Runs and tasks that no longer exist.
+- Without the `APNS_*` variables the watch does not run, and the route answers `503 push_not_configured`.
 
 ## Database
 
