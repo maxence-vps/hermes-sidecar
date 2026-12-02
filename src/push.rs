@@ -3,12 +3,14 @@
 //! The sidecar only knows Devices through [`PushSender`], so tests run without Apple; the real
 //! sender is [`crate::apns::ApnsSender`]. See the "Push notifications" section of `README.md`.
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use utoipa::ToSchema;
+
+use crate::hermes::{HermesClient, encode_path_segment};
 
 /// Shortest and longest device token accepted, in hex characters. Apple's tokens are 64 today,
 /// but Apple asks providers not to rely on a fixed length.
@@ -81,12 +83,47 @@ pub fn parse_token(token: &str) -> Option<String> {
     valid.then(|| token.to_ascii_lowercase())
 }
 
-/// A notification to show on a Device.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The title of a notification whose Conversation has no title, or whose title cannot be read.
+const DEFAULT_TITLE: &str = "Hermes";
+
+/// Longest title shown, in characters.
+const TITLE_LENGTH: usize = 100;
+
+/// Longest preview of the message shown, in characters.
+const PREVIEW_LENGTH: usize = 150;
+
+/// APNs refuses a payload larger than this, in bytes.
+const MAX_PAYLOAD_BYTES: usize = 4096;
+
+/// How long each read of a notification's content from Hermes may take: a slow Hermes delays the
+/// notification by that much at most, then it is sent with the generic text.
+const CONTENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A notification to show on a Device: the title of the Conversation and a preview of the
+/// message that ended the Turn or the Run, or generic text when they are unknown.
+///
+/// `Debug` leaves the title and the preview out: they are the user's text (see `CLAUDE.md`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Notification {
     /// The conversation the notification opens.
     pub session_id: String,
     pub kind: NotificationKind,
+    /// The Conversation's title as plain text, truncated. `None`: [`DEFAULT_TITLE`].
+    title: Option<String>,
+    /// The start of the message as plain text, truncated. `None`: the generic body of `kind`.
+    preview: Option<String>,
+}
+
+impl fmt::Debug for Notification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = |text: &Option<String>| text.as_ref().map(|_| "<redacted>");
+        f.debug_struct("Notification")
+            .field("session_id", &self.session_id)
+            .field("kind", &self.kind)
+            .field("title", &redacted(&self.title))
+            .field("preview", &redacted(&self.preview))
+            .finish()
+    }
 }
 
 /// Why a notification is sent.
@@ -99,37 +136,171 @@ pub enum NotificationKind {
 }
 
 impl Notification {
-    /// "The agent has replied" in this conversation. Generic: the reply never goes through Apple.
+    /// "The agent has replied" in this conversation, generic until [`Self::with_content`].
     pub fn reply(session_id: &str) -> Self {
         Self {
             session_id: session_id.to_owned(),
             kind: NotificationKind::Reply,
+            title: None,
+            preview: None,
         }
     }
 
-    /// "A scheduled job wrote a message" in this conversation. Generic as well.
+    /// "A scheduled job wrote a message" in this conversation, generic until
+    /// [`Self::with_content`].
     pub fn scheduled(session_id: &str) -> Self {
         Self {
             session_id: session_id.to_owned(),
             kind: NotificationKind::Scheduled,
+            title: None,
+            preview: None,
         }
     }
 
-    /// The APNs payload.
+    /// Shows `title` (the Conversation's) and a preview of `message` instead of the generic
+    /// text. Both are made plain text on one line and truncated; one that is missing or empty
+    /// keeps its generic text.
+    pub fn with_content(mut self, title: Option<&str>, message: Option<&str>) -> Self {
+        self.title = title.and_then(|title| plain_text(title, TITLE_LENGTH));
+        self.preview = message.and_then(|message| plain_text(message, PREVIEW_LENGTH));
+        self
+    }
+
+    /// The title shown.
+    pub fn title(&self) -> &str {
+        self.title.as_deref().unwrap_or(DEFAULT_TITLE)
+    }
+
+    /// The text shown under the title.
+    pub fn body(&self) -> &str {
+        match (&self.preview, self.kind) {
+            (Some(preview), _) => preview,
+            (None, NotificationKind::Reply) => "New reply",
+            (None, NotificationKind::Scheduled) => "New message",
+        }
+    }
+
+    /// The APNs payload. Should it ever exceed what APNs accepts, it falls back to the generic
+    /// text.
     pub fn payload(&self) -> Value {
-        let body = match self.kind {
-            NotificationKind::Reply => "New reply",
-            NotificationKind::Scheduled => "New message",
+        let payload = self.payload_with(self.title(), self.body());
+        if payload.to_string().len() <= MAX_PAYLOAD_BYTES {
+            return payload;
+        }
+        let generic = Self {
+            title: None,
+            preview: None,
+            ..self.clone()
         };
+        self.payload_with(generic.title(), generic.body())
+    }
+
+    fn payload_with(&self, title: &str, body: &str) -> Value {
         json!({
             "aps": {
-                "alert": { "title": "Hermes", "body": body },
+                "alert": { "title": title, "body": body },
                 "sound": "default",
                 "thread-id": self.session_id,
             },
             "session_id": self.session_id,
         })
     }
+}
+
+/// The title of Conversation `session_id` and the text of its last reply of the agent, as Hermes
+/// has them, read at the same time. Each is `None` when Hermes cannot say within
+/// [`CONTENT_TIMEOUT`]: the notification then shows the generic text.
+pub(crate) async fn reply_content(
+    hermes: &HermesClient,
+    session_id: &str,
+) -> (Option<String>, Option<String>) {
+    let id = encode_path_segment(session_id);
+    let session_path = format!("/api/sessions/{id}");
+    let messages_path = format!("/api/sessions/{id}/messages?order=latest&limit=10");
+    let (session, messages) = tokio::join!(
+        hermes.get_json::<Value>(&session_path, Some(CONTENT_TIMEOUT)),
+        hermes.get_json::<Value>(&messages_path, Some(CONTENT_TIMEOUT)),
+    );
+    let title = match session {
+        Ok(session) => session_title(&session).map(str::to_owned),
+        Err(error) => {
+            tracing::debug!(%error, "cannot read the title of a conversation to notify");
+            None
+        }
+    };
+    let reply = match messages {
+        Ok(messages) => crate::cron_watch::last_assistant_text(&messages),
+        Err(error) => {
+            tracing::debug!(%error, "cannot read the last reply of a conversation to notify");
+            None
+        }
+    };
+    (title, reply)
+}
+
+/// The title in Hermes's answer to `GET /api/sessions/{id}`: `session.title`, or else `title`.
+fn session_title(session: &Value) -> Option<&str> {
+    [&session["session"]["title"], &session["title"]]
+        .into_iter()
+        .find_map(Value::as_str)
+}
+
+/// `text` as a notification shows it: one line of plain text, at most `max_chars` characters
+/// (an ellipsis ends a cut text). The obvious Markdown goes: heading, quote and list markers at
+/// the start of a line, `*` and backticks. Line breaks, runs of white space and control
+/// characters become one space. `None` when nothing is left.
+fn plain_text(text: &str, max_chars: usize) -> Option<String> {
+    let mut plain = String::new();
+    for line in text.lines() {
+        let words = strip_line_marker(line)
+            .split(|c: char| c.is_whitespace() || c.is_control())
+            .map(|word| word.replace(['*', '`'], ""))
+            .filter(|word| !word.is_empty());
+        for word in words {
+            if !plain.is_empty() {
+                plain.push(' ');
+            }
+            plain.push_str(&word);
+        }
+    }
+    (!plain.is_empty()).then(|| truncate(plain, max_chars))
+}
+
+/// `line` without the Markdown markers that open it: `#` headings, `>` quotes, `-`, `*` and `+`
+/// list items. A marker must be followed by white space (or end the line): `#tag` stays.
+fn strip_line_marker(mut line: &str) -> &str {
+    loop {
+        line = line.trim_start();
+        let rest = after_marker(line, line.trim_start_matches('#'))
+            .or_else(|| after_marker(line, line.strip_prefix('>')?))
+            .or_else(|| after_marker(line, line.strip_prefix(['-', '*', '+'])?));
+        match rest {
+            Some(rest) => line = rest,
+            None => return line,
+        }
+    }
+}
+
+/// `rest`, what follows a marker that opens `line`, if there was one and white space (or the end
+/// of the line) follows it.
+fn after_marker<'a>(line: &str, rest: &'a str) -> Option<&'a str> {
+    let free = rest.is_empty() || rest.starts_with(char::is_whitespace);
+    (rest.len() < line.len() && free).then_some(rest)
+}
+
+/// The first `max_chars` characters of `text`, the last of them an ellipsis when it is cut.
+/// Cuts between characters (never inside one), not between grapheme clusters.
+fn truncate(text: String, max_chars: usize) -> String {
+    if text.chars().nth(max_chars).is_none() {
+        return text;
+    }
+    let cut = text
+        .char_indices()
+        .nth(max_chars.saturating_sub(1))
+        .map_or(text.len(), |(index, _)| index);
+    let mut short = text[..cut].trim_end().to_owned();
+    short.push('…');
+    short
 }
 
 /// What became of one notification.
@@ -348,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn the_payload_is_generic_and_carries_the_session() {
+    fn without_content_the_payload_is_generic_and_carries_the_session() {
         assert_eq!(
             Notification::reply("20261129_090000_ab12cd").payload(),
             json!({
@@ -360,5 +531,147 @@ mod tests {
                 "session_id": "20261129_090000_ab12cd",
             })
         );
+    }
+
+    #[test]
+    fn the_payload_shows_the_title_and_a_preview_of_the_message() {
+        let notification = Notification::reply("20261129_090000_ab12cd")
+            .with_content(Some("Release checklist"), Some("All **3** checks pass."));
+        assert_eq!(
+            notification.payload(),
+            json!({
+                "aps": {
+                    "alert": { "title": "Release checklist", "body": "All 3 checks pass." },
+                    "sound": "default",
+                    "thread-id": "20261129_090000_ab12cd",
+                },
+                "session_id": "20261129_090000_ab12cd",
+            })
+        );
+        assert_eq!(notification.kind, NotificationKind::Reply);
+    }
+
+    #[test]
+    fn missing_or_empty_content_falls_back_to_the_generic_text() {
+        for (title, message) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("  \n\t "), Some("**`  `**")),
+            (Some("#"), Some("- \n> ")),
+        ] {
+            let reply = Notification::reply("s1").with_content(title, message);
+            assert_eq!(reply, Notification::reply("s1"), "{title:?}");
+            assert_eq!(reply.title(), "Hermes");
+            assert_eq!(reply.body(), "New reply");
+            let scheduled = Notification::scheduled("s1").with_content(title, message);
+            assert_eq!(scheduled.body(), "New message");
+        }
+
+        // Each falls back on its own.
+        let untitled = Notification::reply("s1").with_content(None, Some("Done."));
+        assert_eq!((untitled.title(), untitled.body()), ("Hermes", "Done."));
+        let silent = Notification::scheduled("s1").with_content(Some("Daily report"), None);
+        assert_eq!(
+            (silent.title(), silent.body()),
+            ("Daily report", "New message")
+        );
+    }
+
+    #[test]
+    fn collapses_white_space_and_strips_obvious_markdown() {
+        for (text, plain) in [
+            ("Hello\n\nworld", "Hello world"),
+            ("  a \t b\r\n c  ", "a b c"),
+            ("# Summary\nAll good.", "Summary All good."),
+            ("### Steps\n- one\n* two\n+ three", "Steps one two three"),
+            ("> quoted\n> > twice", "quoted twice"),
+            ("Use `cargo test` **now**", "Use cargo test now"),
+            ("```rust\nfn main() {}\n```", "rust fn main() {}"),
+            ("#hashtag -5 degrees, 3 * 4", "#hashtag -5 degrees, 3 4"),
+            ("a\u{0}b\u{1b}[0mc", "a b [0mc"),
+            ("line\u{2028}separator", "line separator"),
+        ] {
+            assert_eq!(plain_text(text, 150).as_deref(), Some(plain), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn truncates_on_a_character_boundary_with_an_ellipsis() {
+        assert_eq!(plain_text("short", 10).as_deref(), Some("short"));
+        assert_eq!(plain_text("exactly 10", 10).as_deref(), Some("exactly 10"));
+        assert_eq!(plain_text("eleven char", 10).as_deref(), Some("eleven ch…"));
+        // No space before the ellipsis.
+        assert_eq!(plain_text("one two three", 5).as_deref(), Some("one…"));
+
+        // Multibyte characters count as one and are never cut.
+        let accents = "é".repeat(200);
+        let cut = plain_text(&accents, 150).unwrap();
+        assert_eq!(cut.chars().count(), 150);
+        assert_eq!(cut, format!("{}…", "é".repeat(149)));
+        let emoji = "🚀🎉".repeat(100);
+        let cut = plain_text(&emoji, 100).unwrap();
+        assert_eq!(cut.chars().count(), 100);
+        assert!(cut.ends_with("🚀…"), "{cut}");
+
+        let (title, reply) = ("Titre ".repeat(40), "Réponse ".repeat(40));
+        let notification =
+            Notification::reply("s1").with_content(Some(title.as_str()), Some(reply.as_str()));
+        assert_eq!(notification.title().chars().count(), 100);
+        assert_eq!(notification.body().chars().count(), 150);
+        assert!(notification.body().ends_with('…'));
+    }
+
+    #[test]
+    fn the_payload_stays_well_under_the_apns_limit() {
+        // The worst case: the longest id, characters of 4 bytes, and quotes JSON escapes.
+        let session_id = "\"".repeat(crate::projects::MAX_CONVERSATION_ID_LEN);
+        let (title, reply) = ("🚀".repeat(500), "\"𝄞".repeat(500));
+        let notification = Notification::scheduled(&session_id)
+            .with_content(Some(title.as_str()), Some(reply.as_str()));
+        let payload = notification.payload();
+        assert_eq!(payload["session_id"], session_id.as_str());
+        assert_ne!(payload["aps"]["alert"]["body"], "New message");
+        let size = payload.to_string().len();
+        assert!(size <= MAX_PAYLOAD_BYTES * 3 / 4, "{size} bytes");
+    }
+
+    #[test]
+    fn a_payload_too_large_for_apns_falls_back_to_the_generic_text() {
+        // Not reachable through `with_content`, which truncates first.
+        let notification = Notification {
+            title: Some("Release checklist".to_owned()),
+            preview: Some("x".repeat(MAX_PAYLOAD_BYTES)),
+            ..Notification::reply("s1")
+        };
+        let payload = notification.payload();
+        assert_eq!(payload["aps"]["alert"]["title"], "Hermes");
+        assert_eq!(payload["aps"]["alert"]["body"], "New reply");
+        assert_eq!(payload["session_id"], "s1");
+    }
+
+    #[test]
+    fn debug_output_leaves_the_text_out() {
+        let notification = Notification::reply("20261129_090000_ab12cd")
+            .with_content(Some("Secret project"), Some("The password is hunter2"));
+        let debug = format!("{notification:?} {notification:#?}");
+        assert!(debug.contains("20261129_090000_ab12cd"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        for secret in ["Secret", "project", "password", "hunter2"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+    }
+
+    #[test]
+    fn reads_the_title_of_a_session() {
+        assert_eq!(
+            session_title(&json!({ "session": { "title": "A" }, "title": "B" })),
+            Some("A")
+        );
+        assert_eq!(
+            session_title(&json!({ "id": "s1", "title": "B" })),
+            Some("B")
+        );
+        assert_eq!(session_title(&json!({ "id": "s1", "title": null })), None);
+        assert_eq!(session_title(&json!([])), None);
     }
 }

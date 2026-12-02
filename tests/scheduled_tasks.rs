@@ -328,6 +328,11 @@ async fn setup() -> Setup {
     }
 }
 
+/// The notification of Run `id`, which has no title and ended with `reply`.
+fn run_notification(id: &str, reply: &str) -> Notification {
+    Notification::scheduled(id).with_content(None, Some(reply))
+}
+
 /// Sends a message in `session_id` through the sidecar and reads the whole turn.
 async fn send(app: &Router, session_id: &str, message: &str) {
     let request = Request::post(format!("/sessions/{session_id}/chat/stream"))
@@ -455,7 +460,7 @@ async fn a_run_whose_conversation_is_gone_is_notified_as_before() {
     assert!(setup.hermes.deleted.lock().unwrap().is_empty());
     assert_eq!(
         setup.notifications(1).await,
-        [Notification::scheduled("local-run1")]
+        [run_notification("local-run1", "Appelle l'ORL.")]
     );
 }
 
@@ -473,7 +478,7 @@ async fn a_link_to_a_job_hermes_no_longer_has_is_dropped() {
     assert!(setup.hermes.chats.lock().unwrap().is_empty());
     assert_eq!(
         setup.notifications(1).await,
-        [Notification::scheduled("local-run1")]
+        [run_notification("local-run1", "Appelle l'ORL.")]
     );
 }
 
@@ -497,7 +502,7 @@ async fn an_unlinked_run_stays_in_its_own_session() {
     assert!(setup.hermes.deleted.lock().unwrap().is_empty());
     assert_eq!(
         setup.notifications(1).await,
-        [Notification::scheduled("local-run2")]
+        [run_notification("local-run2", "3 issues.")]
     );
 }
 

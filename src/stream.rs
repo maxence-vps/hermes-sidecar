@@ -294,7 +294,11 @@ async fn run_turn(
         scheduled_tasks::link_new_tasks(&hermes, push.db(), &session_id, &before).await;
     }
     if outcome == TurnOutcome::Completed {
-        push.notify(&Notification::reply(&session_id)).await;
+        // Read now that the session is free: a slow Hermes only delays the notification.
+        let (title, reply) = crate::push::reply_content(&hermes, &session_id).await;
+        let notification =
+            Notification::reply(&session_id).with_content(title.as_deref(), reply.as_deref());
+        push.notify(&notification).await;
     }
 }
 

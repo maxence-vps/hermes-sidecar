@@ -10,7 +10,7 @@ The app wants a notification when the agent has replied, even when it is in the 
 
 ## Consequences
 
-- The notification is generic ("New reply") and only carries the session id: the reply text never goes through Apple.
+- The notification is generic ("New reply") and only carries the session id: the reply text never goes through Apple. (Superseded by ADR 0005: the title and a preview of the reply now go in the payload.)
 - The sidecar stores device tokens. They identify a device to APNs only for this app's topic, and are deleted when APNs reports them invalid.
 - TLS roots are built into the binary (`webpki-root-certs`), so the image needs no CA bundle; they change only with a dependency update.
 - Each team (Apple Developer account) runs its own sidecar with its own key and topic; nothing Apple-specific is in the code.
