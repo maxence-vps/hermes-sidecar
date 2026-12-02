@@ -31,6 +31,11 @@ Several people run this sidecar with different setups (plain Docker, Dokploy, wi
 - **The sidecar now changes and deletes Scheduled Tasks**, when the app asks: `PATCH /api/jobs/{id}`, `POST /api/jobs/{id}/pause` and `/resume`, `DELETE /api/jobs/{id}`, and, for a deleted task, `DELETE /api/sessions/{id}` on each of its Runs and of the conversations made by replying to them. Until now it only deleted a Run it had just delivered.
 - **New calls to Hermes** (with push on): for each Run that just ended, `GET /api/jobs` (once per poll) and the Run's first messages; on each `GET /scheduled-tasks`, `GET /api/jobs` and, when Runs are linked, `GET /api/sessions?source=cron`.
 
+## What changed with the notification content (2026-12), for whoever updates an instance
+
+- **No new setting and no migration**: with push on, notifications now show the Conversation's title and a preview of the agent's last reply instead of "Hermes" / "New reply" (see `docs/adr/0005-notification-content-in-the-payload.md`). That text now goes through Apple; users can hide previews in iOS settings.
+- **New calls to Hermes** (with push on), once each relayed turn completes: `GET /api/sessions/{id}` and `GET /api/sessions/{id}/messages?order=latest&limit=10`, 5 seconds at most each. A scheduled run makes no new call: the watch reuses what it already read.
+
 ## Commands
 
 ```sh
