@@ -614,8 +614,9 @@ mod tests {
         assert_eq!(cut.chars().count(), 100);
         assert!(cut.ends_with("🚀…"), "{cut}");
 
+        let (title, reply) = ("Titre ".repeat(40), "Réponse ".repeat(40));
         let notification = Notification::reply("s1")
-            .with_content(Some(&"Titre ".repeat(40)), Some(&"Réponse ".repeat(40)));
+            .with_content(Some(title.as_str()), Some(reply.as_str()));
         assert_eq!(notification.title().chars().count(), 100);
         assert_eq!(notification.body().chars().count(), 150);
         assert!(notification.body().ends_with('…'));
@@ -625,8 +626,9 @@ mod tests {
     fn the_payload_stays_well_under_the_apns_limit() {
         // The worst case: the longest id, characters of 4 bytes, and quotes JSON escapes.
         let session_id = "\"".repeat(crate::projects::MAX_CONVERSATION_ID_LEN);
+        let (title, reply) = ("🚀".repeat(500), "\"𝄞".repeat(500));
         let notification = Notification::scheduled(&session_id)
-            .with_content(Some(&"🚀".repeat(500)), Some(&"\"𝄞".repeat(500)));
+            .with_content(Some(title.as_str()), Some(reply.as_str()));
         let payload = notification.payload();
         assert_eq!(payload["session_id"], session_id.as_str());
         assert_ne!(payload["aps"]["alert"]["body"], "New message");
