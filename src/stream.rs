@@ -296,8 +296,8 @@ async fn run_turn(
     if outcome == TurnOutcome::Completed {
         // Read now that the session is free: a slow Hermes only delays the notification.
         let (title, reply) = crate::push::reply_content(&hermes, &session_id).await;
-        let notification = Notification::reply(&session_id)
-            .with_content(title.as_deref(), reply.as_deref());
+        let notification =
+            Notification::reply(&session_id).with_content(title.as_deref(), reply.as_deref());
         push.notify(&notification).await;
     }
 }

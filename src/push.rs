@@ -570,8 +570,7 @@ mod tests {
         // Each falls back on its own.
         let untitled = Notification::reply("s1").with_content(None, Some("Done."));
         assert_eq!((untitled.title(), untitled.body()), ("Hermes", "Done."));
-        let silent = Notification::scheduled("s1")
-            .with_content(Some("Daily report"), None);
+        let silent = Notification::scheduled("s1").with_content(Some("Daily report"), None);
         assert_eq!(
             (silent.title(), silent.body()),
             ("Daily report", "New message")
@@ -615,8 +614,8 @@ mod tests {
         assert!(cut.ends_with("🚀…"), "{cut}");
 
         let (title, reply) = ("Titre ".repeat(40), "Réponse ".repeat(40));
-        let notification = Notification::reply("s1")
-            .with_content(Some(title.as_str()), Some(reply.as_str()));
+        let notification =
+            Notification::reply("s1").with_content(Some(title.as_str()), Some(reply.as_str()));
         assert_eq!(notification.title().chars().count(), 100);
         assert_eq!(notification.body().chars().count(), 150);
         assert!(notification.body().ends_with('…'));
