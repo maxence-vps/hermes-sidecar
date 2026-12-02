@@ -124,9 +124,10 @@ impl CronWatch {
                 {
                     continue;
                 }
-                self.push
-                    .notify(&Notification::scheduled(&session.id))
-                    .await;
+                // The title is `<task name> · <date>`, and the reply is the one already read.
+                let notification = Notification::scheduled(&session.id)
+                    .with_content(session.title.as_deref(), reply.as_deref());
+                self.push.notify(&notification).await;
             }
             // Sessions come most recently active first: older pages only matter while this one
             // still brought new runs (many runs at once, or the first poll).
@@ -271,24 +272,13 @@ impl CronWatch {
             "/api/sessions/{}/messages?order=latest&limit=10",
             encode_path_segment(session_id)
         );
-        let messages = match self.hermes.get(&path).await {
-            Ok(answer) => answer.body,
+        match self.hermes.get(&path).await {
+            Ok(answer) => answer.body.as_ref().and_then(last_assistant_text),
             Err(error) => {
                 tracing::warn!(%error, "cannot read the last message of a scheduled run");
-                return None;
+                None
             }
-        };
-        messages
-            .as_ref()
-            .and_then(|body| body.get("data"))
-            .and_then(Value::as_array)
-            .and_then(|messages| {
-                messages
-                    .iter()
-                    .rev()
-                    .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
-                    .find_map(message_text)
-            })
+        }
     }
 
     /// Which of these runs are already recorded, in one read: a quiet poll writes nothing.
@@ -445,6 +435,19 @@ fn is_old(ended_at: f64) -> bool {
         .unwrap_or_default()
         .as_secs_f64();
     now - ended_at > MAX_AGE.as_secs_f64()
+}
+
+/// The text of the last reply of the agent in Hermes's answer to
+/// `GET /api/sessions/{id}/messages?order=latest`, whose `data` lists the latest messages oldest
+/// first.
+pub(crate) fn last_assistant_text(messages: &Value) -> Option<String> {
+    messages
+        .get("data")
+        .and_then(Value::as_array)?
+        .iter()
+        .rev()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .find_map(message_text)
 }
 
 /// The text of a message: `content` as a string, or its `text` parts joined by new lines.
@@ -757,6 +760,20 @@ mod tests {
         );
         assert_eq!(message_text(&json!({ "content": "  " })), None);
         assert_eq!(message_text(&json!({ "content": null })), None);
+    }
+
+    #[test]
+    fn reads_the_last_reply_of_the_agent() {
+        let messages = json!({ "data": [
+            { "role": "assistant", "content": "First." },
+            { "role": "user", "content": "And?" },
+            { "role": "assistant", "content": "Second." },
+            { "role": "assistant", "content": null, "tool_calls": [] },
+            { "role": "tool", "content": "{}" },
+        ]});
+        assert_eq!(last_assistant_text(&messages).as_deref(), Some("Second."));
+        assert_eq!(last_assistant_text(&json!({ "data": [] })), None);
+        assert_eq!(last_assistant_text(&json!({ "error": "x" })), None);
     }
 
     #[test]

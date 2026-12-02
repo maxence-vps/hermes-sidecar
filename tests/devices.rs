@@ -4,11 +4,11 @@
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
     http::{Method, Request, StatusCode, header},
     response::Response,
-    routing::post,
+    routing::{get, post},
 };
 use futures_util::stream;
 use hermes_sidecar::{
@@ -416,6 +416,7 @@ async fn a_completed_turn_notifies_every_device() {
 
     run_turn(&app.router).await;
 
+    // This Hermes cannot give the title nor the messages: the notification is generic.
     let sent = wait_for_sends(&app.sender, 2).await;
     assert_eq!(
         sent,
@@ -518,6 +519,65 @@ async fn each_turn_notifies_once() {
     run_turn(&app.router).await;
 
     assert_eq!(wait_for_sends(&app.sender, 2).await.len(), 2);
+}
+
+/// A fake Hermes whose chat stream completes, with a titled session whose last reply is `reply`.
+async fn fake_hermes_with_content(reply: &'static str) -> String {
+    let session = json!({ "id": SESSION, "title": "Release checklist" });
+    let messages = json!({ "object": "list", "data": [
+        { "id": "1", "role": "user", "content": "Hi" },
+        { "id": "2", "role": "assistant", "content": reply },
+        { "id": "3", "role": "tool", "content": "{\"ok\": true}" },
+    ]});
+    let app = Router::new()
+        .route(
+            "/api/sessions/{session_id}/chat/stream",
+            post(move || async move {
+                let events = COMPLETED_TURN.iter();
+                let body = stream::iter(events.map(|event| Ok::<_, Infallible>(*event)));
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/api/sessions/{session_id}",
+            get(move || async move { Json(session) }),
+        )
+        .route(
+            "/api/sessions/{session_id}/messages",
+            get(move || async move { Json(messages) }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_completed_turn_shows_the_title_and_the_last_reply() {
+    let reply = "# Done\n\nThe **release** checklist is complete: all `12` items are checked, \
+                 the changelog is written, the tag is pushed and the build is green on every \
+                 platform we support.";
+    let app = app_with_push(&fake_hermes_with_content(reply).await).await;
+    register(&app.router, &token(1), "ios", "production").await;
+
+    run_turn(&app.router).await;
+
+    let sent = wait_for_sends(&app.sender, 1).await;
+    assert_eq!(sent.len(), 1);
+    let payload = sent[0].1.payload();
+    assert_eq!(payload["aps"]["alert"]["title"], "Release checklist");
+    let body = payload["aps"]["alert"]["body"].as_str().unwrap();
+    assert!(
+        body.starts_with("Done The release checklist is complete: all 12 items"),
+        "{body}"
+    );
+    assert!(body.ends_with('…'), "{body}");
+    assert_eq!(body.chars().count(), 150);
+    assert_eq!(payload["aps"]["thread-id"], SESSION);
+    assert_eq!(payload["session_id"], SESSION);
 }
 
 #[tokio::test]

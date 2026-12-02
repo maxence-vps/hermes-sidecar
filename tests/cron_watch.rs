@@ -16,7 +16,7 @@ use hermes_sidecar::{
     cron_watch::CronWatch,
     db,
     hermes::HermesClient,
-    push::{Device, Environment, Notification, Platform, Push, PushSender},
+    push::{Device, Environment, Notification, NotificationKind, Platform, Push, PushSender},
     stream::StreamRelay,
 };
 use serde_json::{Value, json};
@@ -113,17 +113,17 @@ impl Setup {
     }
 
     fn notified(&self) -> Vec<String> {
-        self.sender
-            .sent()
+        self.notifications()
             .into_iter()
-            .map(|(_, notification)| {
-                assert_eq!(
-                    notification,
-                    Notification::scheduled(&notification.session_id)
-                );
+            .map(|notification| {
+                assert_eq!(notification.kind, NotificationKind::Scheduled);
                 notification.session_id
             })
             .collect()
+    }
+
+    fn notifications(&self) -> Vec<Notification> {
+        self.sender.sent().into_iter().map(|(_, n)| n).collect()
     }
 }
 
@@ -274,6 +274,46 @@ async fn a_run_without_readable_messages_still_notifies() {
     ));
     watch.poll().await.unwrap();
     assert_eq!(setup.notified(), ["no_messages"]);
+    // Nothing to preview: the generic text.
+    assert_eq!(
+        setup.notifications(),
+        [Notification::scheduled("no_messages")]
+    );
+}
+
+#[tokio::test]
+async fn a_run_shows_its_title_and_a_preview_of_its_reply() {
+    let setup = setup().await;
+    let watch = setup.watch();
+    watch.poll().await.unwrap();
+
+    let mut run = cron_session("titled", Some(now()), Some("cron_complete"));
+    run["title"] = json!("Report · Dec 01 08:00");
+    setup.hermes.add(run);
+    setup
+        .hermes
+        .reply("titled", "## Summary\n\n- **3** new issues");
+    setup
+        .hermes
+        .add(cron_session("untitled", Some(now()), Some("cron_complete")));
+    setup.hermes.reply("untitled", "Time to call the doctor.");
+    watch.poll().await.unwrap();
+
+    let notifications = setup.notifications();
+    let shown: Vec<(&str, &str, &str)> = notifications
+        .iter()
+        .map(|n| (n.session_id.as_str(), n.title(), n.body()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("untitled", "Hermes", "Time to call the doctor."),
+            ("titled", "Report · Dec 01 08:00", "Summary 3 new issues"),
+        ]
+    );
+    let payload = notifications[1].payload();
+    assert_eq!(payload["aps"]["thread-id"], "titled");
+    assert_eq!(payload["session_id"], "titled");
 }
 
 #[tokio::test]

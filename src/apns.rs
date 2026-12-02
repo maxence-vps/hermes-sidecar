@@ -385,7 +385,8 @@ mod tests {
     #[tokio::test]
     async fn sends_an_alert_to_the_environment_of_the_device() {
         let (sender, fake) = sender_with_fake(vec![]).await;
-        let notification = Notification::reply("20261129_090000_ab12cd");
+        let notification = Notification::reply("20261129_090000_ab12cd")
+            .with_content(Some("Release checklist"), Some("All checks pass."));
 
         let outcome = sender
             .send(&device(Environment::Sandbox), &notification)
@@ -406,6 +407,10 @@ mod tests {
         let authorization = headers["authorization"].to_str().unwrap();
         assert_eq!(authorization, format!("Bearer {}", sender.provider_token()));
         assert_eq!(body, &notification.payload());
+        assert_eq!(body["aps"]["alert"]["title"], "Release checklist");
+        assert_eq!(body["aps"]["alert"]["body"], "All checks pass.");
+        assert_eq!(body["aps"]["thread-id"], "20261129_090000_ab12cd");
+        assert_eq!(body["session_id"], "20261129_090000_ab12cd");
     }
 
     #[tokio::test]
