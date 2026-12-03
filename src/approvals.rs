@@ -2,11 +2,165 @@
 //! sidecar reads the pending Approval from the run (`GET /v1/runs/{run_id}`), so that a reopened
 //! Conversation or a second Device can show it. See the "Approvals" section of `README.md`.
 
-use serde::Serialize;
-use serde_json::Value;
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use utoipa::ToSchema;
+use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::hermes::{HermesClient, HermesError, encode_path_segment};
+use crate::{
+    error::{AppError, ErrorBody, JsonBody},
+    hermes::{HermesClient, HermesError, encode_path_segment},
+    state::AppState,
+    stream::validate_session_id,
+};
+
+/// Tag of the approval route in the OpenAPI spec.
+const TAG: &str = "streams";
+
+/// The approval routes, to merge into the protected router.
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(answer_approval))
+}
+
+/// Body of `POST /sessions/{id}/approval`. Not `Debug`: the choice stays out of logs.
+#[derive(Deserialize, ToSchema)]
+pub struct ApprovalAnswer {
+    /// The `request_id` of the Approval, from its `approval.request` event or from
+    /// `pending_approval` in the stream status.
+    #[schema(example = "7f3c2a9e1b4d")]
+    pub request_id: String,
+    /// The answer: `once`, `session`, `always` or `deny`. Sent to Hermes as it is: Hermes
+    /// refuses one that is not in the `choices` of the Approval.
+    #[schema(example = "once")]
+    pub choice: String,
+}
+
+/// What Hermes did with an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    /// This answer resolved the Approval.
+    Resolved,
+    /// The Approval was already resolved, by another answer: nothing changed.
+    AlreadyResolved,
+}
+
+/// Answer of `POST /sessions/{id}/approval`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApprovalAnswered {
+    /// The Approval that was answered.
+    #[schema(example = "7f3c2a9e1b4d")]
+    pub request_id: String,
+    pub status: ApprovalStatus,
+}
+
+/// Answers the Approval a turn of this conversation waits for.
+///
+/// The sidecar finds the run of the active turn and reads the generation of the Approval from
+/// Hermes (`GET /v1/runs/{run_id}`), then sends `{request_id, execution_generation, choice}` to
+/// Hermes `POST /v1/runs/{run_id}/approval`. The choice is not checked here. Answers to one turn
+/// are made one at a time, so two answers at once never call Hermes twice for the same Approval:
+/// the second one is `409 approval_not_pending`, or `already_resolved` when Hermes says so.
+/// `always` is saved by Hermes in its command allowlist and cannot be undone through the API.
+#[utoipa::path(
+    post,
+    path = "/sessions/{id}/approval",
+    tag = TAG,
+    security(("bearer" = [])),
+    params(
+        ("id" = String, Path, description = "Hermes session id", example = "20260412_101500_ab12cd"),
+    ),
+    request_body = ApprovalAnswer,
+    responses(
+        (status = OK, description = "Hermes resolved the Approval, or it already was (`already_resolved`)", body = ApprovalAnswered),
+        (status = BAD_REQUEST, description = "The body is not a JSON object with `request_id` and `choice` (`invalid_body`)", body = ErrorBody),
+        (status = UNAUTHORIZED, description = "Missing or invalid API key", body = ErrorBody),
+        (status = NOT_FOUND, description = "No turn is running in this conversation (`stream_not_active`), or Hermes has no such run (`run_not_found`)", body = ErrorBody),
+        (status = CONFLICT, description = "The Approval is not pending any more (`approval_not_pending`), or belongs to an earlier execution (`stale_generation`)", body = ErrorBody),
+        (status = UNPROCESSABLE_ENTITY, description = "Invalid session id (`invalid_conversation_id`), or Hermes refused the answer, for instance a choice the Approval does not offer (`approval_rejected`)", body = ErrorBody),
+        (status = BAD_GATEWAY, description = "Hermes is unreachable or failed (`hermes_unavailable`)", body = ErrorBody),
+    )
+)]
+async fn answer_approval(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    JsonBody(answer): JsonBody<ApprovalAnswer>,
+) -> Result<Json<ApprovalAnswered>, AppError> {
+    validate_session_id(&session_id)?;
+    let turn = state
+        .streams
+        .get_turn(&session_id)
+        .ok_or(AppError::StreamNotActive)?;
+    // A turn that Hermes has not named a run for yet cannot wait for anything.
+    let run_id = turn.run_id().ok_or(AppError::ApprovalNotPending)?;
+    // One answer at a time: the next one finds the Approval gone and is refused here, instead
+    // of reaching Hermes a second time.
+    let _one_at_a_time = turn.answer_lock().lock().await;
+    let pending = pending_approvals(&state.hermes, &run_id)
+        .await
+        .map_err(run_error)?;
+    let control = pending
+        .into_iter()
+        .find(|control| control.approval.request_id == answer.request_id)
+        .ok_or(AppError::ApprovalNotPending)?;
+    let body = json!({
+        "request_id": answer.request_id,
+        "execution_generation": control.execution_generation,
+        "choice": answer.choice,
+    });
+    let path = format!("/v1/runs/{}/approval", encode_path_segment(&run_id));
+    let reply = state
+        .hermes
+        .request_any(Method::POST, &path, Some(&body))
+        .await?;
+    let status = approval_status(reply.status, reply.body.as_ref())?;
+    Ok(Json(ApprovalAnswered {
+        request_id: answer.request_id,
+        status,
+    }))
+}
+
+/// A failed read of the run: Hermes says it has no such run, or it failed.
+fn run_error(error: HermesError) -> AppError {
+    match error {
+        HermesError::Status(404) => AppError::RunNotFound,
+        error => AppError::Hermes(error),
+    }
+}
+
+/// What the answer of Hermes to `POST /v1/runs/{run_id}/approval` means. Success is `resolved`
+/// or `already_resolved`; the refusals carry a reason code in `error.code`.
+fn approval_status(status: u16, body: Option<&Value>) -> Result<ApprovalStatus, AppError> {
+    let code = body
+        .and_then(|body| body.pointer("/error/code"))
+        .and_then(Value::as_str);
+    match (status, code) {
+        (200..300, _) => {
+            let already = body
+                .and_then(|body| body.get("status"))
+                .and_then(Value::as_str)
+                == Some("already_resolved");
+            Ok(if already {
+                ApprovalStatus::AlreadyResolved
+            } else {
+                ApprovalStatus::Resolved
+            })
+        }
+        (404, _) | (409, Some("not_found")) => Err(AppError::RunNotFound),
+        (409, Some("stale_generation")) => Err(AppError::StaleGeneration),
+        (409, Some("approval_not_pending")) => Err(AppError::ApprovalNotPending),
+        // Hermes's own reason, for a refusal it makes (`invalid_params`, an unknown 409).
+        (400 | 409 | 422, code) => Err(AppError::ApprovalRejected(
+            code.unwrap_or("unspecified").to_owned(),
+        )),
+        (status, _) => Err(HermesError::Status(status).into()),
+    }
+}
 
 /// An Approval waiting for the user's answer, as `GET /sessions/{id}/stream/status` shows it.
 #[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]

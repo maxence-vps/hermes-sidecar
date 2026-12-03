@@ -18,6 +18,7 @@ use utoipa::{
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
+    approvals,
     auth::require_api_key,
     devices, docs,
     error::{AppError, ErrorBody},
@@ -69,6 +70,7 @@ pub fn router(state: AppState) -> Router {
     let protected = OpenApiRouter::new()
         .routes(routes!(status))
         .routes(routes!(get_media))
+        .merge(approvals::router())
         .merge(devices::router())
         .merge(files::router())
         .merge(projects::router())

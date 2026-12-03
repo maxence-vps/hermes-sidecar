@@ -5,7 +5,7 @@ use std::{
     convert::Infallible,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -64,6 +64,10 @@ struct FakeState {
     approval_posts: Mutex<Vec<Value>>,
     /// The `GET /v1/runs/{id}` calls.
     run_gets: AtomicUsize,
+    /// How long `POST /v1/runs/{id}/approval` takes to answer.
+    approval_delay: Mutex<Duration>,
+    /// Whether an answer to `POST /v1/runs/{id}/approval` ends the wait, as in Hermes.
+    resolve_on_post: AtomicBool,
     /// The answer of `GET /v1/capabilities`.
     capabilities: Mutex<Value>,
 }
@@ -116,6 +120,22 @@ impl FakeHermes {
 
     fn set_run_answer(&self, status: u16, body: Value) {
         *self.state.run.lock().unwrap() = (status, body);
+    }
+
+    fn set_approval_answer(&self, status: u16, body: Value) {
+        *self.state.approval_answer.lock().unwrap() = (status, body);
+    }
+
+    /// Hermes refuses with `status` and the error code `code`.
+    fn refuse_approval(&self, status: u16, code: &str) {
+        self.set_approval_answer(
+            status,
+            json!({"error": {"message": code, "type": "invalid_request_error", "code": code}}),
+        );
+    }
+
+    fn approval_posts(&self) -> Vec<Value> {
+        self.state.approval_posts.lock().unwrap().clone()
     }
 }
 
@@ -172,7 +192,12 @@ async fn post_approval(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     state.approval_posts.lock().unwrap().push(body);
+    let delay = *state.approval_delay.lock().unwrap();
+    tokio::time::sleep(delay).await;
     let (status, body) = state.approval_answer.lock().unwrap().clone();
+    if status == 200 && state.resolve_on_post.load(Ordering::SeqCst) {
+        *state.run.lock().unwrap() = (200, run_body(&[]));
+    }
     (StatusCode::from_u16(status).unwrap(), Json(body))
 }
 
@@ -361,4 +386,287 @@ async fn startup_check_does_not_fail_when_hermes_is_down() {
         check_capabilities(&HermesClient::new(&config(&url))).await,
         None
     );
+}
+
+async fn post_answer(app: &Router, session: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::post(format!("/sessions/{session}/approval"))
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn answer(request_id: &str, choice: &str) -> Value {
+    json!({"request_id": request_id, "choice": choice})
+}
+
+/// A turn parked on the approval `req_1`, as Hermes shows it.
+async fn parked_turn(fake: &FakeHermes, app: &Router) -> Response {
+    let turn = start_turn(app, SESSION).await;
+    fake.set_pending(&["req_1"]);
+    fake.send(&approval_request_event("req_1"));
+    status_where(app, SESSION, |s| !s["pending_approval"].is_null()).await;
+    turn
+}
+
+fn code_of(body: &Value) -> &str {
+    body["error"]["code"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn answers_an_approval_through_hermes() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+
+    let (status, body) = post_answer(&app, SESSION, answer("req_1", "once")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"request_id": "req_1", "status": "resolved"}));
+    // Hermes gets the generation the sidecar read from the run, not one from the client.
+    assert_eq!(
+        fake.approval_posts(),
+        [json!({"request_id": "req_1", "execution_generation": 7, "choice": "once"})]
+    );
+}
+
+#[tokio::test]
+async fn already_resolved_is_a_success() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    fake.set_approval_answer(
+        200,
+        json!({"run_id": RUN, "status": "already_resolved", "prompt_id": "req_1"}),
+    );
+
+    let (status, body) = post_answer(&app, SESSION, answer("req_1", "deny")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"request_id": "req_1", "status": "already_resolved"})
+    );
+}
+
+#[tokio::test]
+async fn hermes_refusals_keep_their_codes() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+
+    for (hermes_status, hermes_code, status, code) in [
+        (
+            409,
+            "approval_not_pending",
+            StatusCode::CONFLICT,
+            "approval_not_pending",
+        ),
+        (
+            409,
+            "stale_generation",
+            StatusCode::CONFLICT,
+            "stale_generation",
+        ),
+        (404, "run_not_found", StatusCode::NOT_FOUND, "run_not_found"),
+        (409, "not_found", StatusCode::NOT_FOUND, "run_not_found"),
+        (
+            400,
+            "invalid_params",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "approval_rejected",
+        ),
+    ] {
+        fake.refuse_approval(hermes_status, hermes_code);
+        let (got, body) = post_answer(&app, SESSION, answer("req_1", "once")).await;
+        assert_eq!((got, code_of(&body)), (status, code), "{hermes_code}");
+    }
+}
+
+#[tokio::test]
+async fn an_approval_that_is_not_pending_never_reaches_hermes() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+
+    // Another request id, then none at all.
+    for request_id in ["req_other"] {
+        let (status, body) = post_answer(&app, SESSION, answer(request_id, "once")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code_of(&body), "approval_not_pending");
+    }
+    fake.set_pending(&[]);
+    let (status, body) = post_answer(&app, SESSION, answer("req_1", "once")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code_of(&body), "approval_not_pending");
+    assert!(fake.approval_posts().is_empty());
+}
+
+#[tokio::test]
+async fn a_run_hermes_forgot_is_not_found() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    fake.set_run_answer(404, json!({}));
+
+    let (status, body) = post_answer(&app, SESSION, answer("req_1", "once")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code_of(&body), "run_not_found");
+}
+
+#[tokio::test]
+async fn without_an_active_turn_there_is_nothing_to_answer() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+
+    let (status, body) = post_answer(&app, SESSION, answer("req_1", "once")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code_of(&body), "stream_not_active");
+
+    // Nor after the turn ended.
+    let _turn = parked_turn(&fake, &app).await;
+    fake.finish();
+    status_where(&app, SESSION, |s| s["is_active"] == false).await;
+    let (status, body) = post_answer(&app, SESSION, answer("req_1", "once")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code_of(&body), "stream_not_active");
+    assert!(fake.approval_posts().is_empty());
+}
+
+#[tokio::test]
+async fn a_turn_without_a_known_run_has_no_approval() {
+    // Hermes sent no event yet, so the sidecar knows no run.
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = start_turn(&app, SESSION).await;
+    let (status, body) = post_answer(&app, SESSION, answer("req_1", "once")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code_of(&body), "approval_not_pending");
+}
+
+#[tokio::test]
+async fn hermes_failing_is_hermes_unavailable() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+
+    // On the answer.
+    fake.refuse_approval(503, "storage_unavailable");
+    let (status, body) = post_answer(&app, SESSION, answer("req_1", "once")).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(code_of(&body), "hermes_unavailable");
+
+    // On the read of the run.
+    fake.set_run_answer(500, json!({}));
+    let (status, body) = post_answer(&app, SESSION, answer("req_1", "once")).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(code_of(&body), "hermes_unavailable");
+}
+
+#[tokio::test]
+async fn an_invalid_choice_goes_to_hermes_and_its_refusal_comes_back() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    fake.refuse_approval(400, "invalid_params");
+
+    let (status, body) = post_answer(&app, SESSION, answer("req_1", "sometimes")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code_of(&body), "approval_rejected");
+    assert_eq!(fake.approval_posts()[0]["choice"], "sometimes");
+    // Neither the choice nor the text of the request is echoed back.
+    let text = body.to_string();
+    assert!(!text.contains("sometimes"), "{text}");
+    assert!(!text.contains("rm -rf"), "{text}");
+}
+
+#[tokio::test]
+async fn two_answers_at_once_call_hermes_once() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    *fake.state.approval_delay.lock().unwrap() = Duration::from_millis(150);
+    fake.state.resolve_on_post.store(true, Ordering::SeqCst);
+
+    let (first, second) = tokio::join!(
+        post_answer(&app, SESSION, answer("req_1", "once")),
+        post_answer(&app, SESSION, answer("req_1", "deny")),
+    );
+    let mut outcomes = [
+        (first.0.as_u16(), code_of_or_status(&first.1)),
+        (second.0.as_u16(), code_of_or_status(&second.1)),
+    ];
+    outcomes.sort();
+    assert_eq!(
+        outcomes,
+        [
+            (200, "resolved".to_owned()),
+            (409, "approval_not_pending".to_owned()),
+        ]
+    );
+    assert_eq!(fake.approval_posts().len(), 1);
+}
+
+/// The error code of a refusal, or the `status` of a success.
+fn code_of_or_status(body: &Value) -> String {
+    body["error"]["code"]
+        .as_str()
+        .or_else(|| body["status"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn the_answer_route_validates_its_input() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+
+    let (status, body) = post_answer(&app, "a%2Fb", answer("req_1", "once")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code_of(&body), "invalid_conversation_id");
+
+    for bad in [
+        json!({}),
+        json!({"request_id": "req_1"}),
+        json!({"choice": "once"}),
+    ] {
+        let (status, body) = post_answer(&app, SESSION, bad).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(code_of(&body), "invalid_body");
+    }
+
+    let request = Request::post(format!("/sessions/{SESSION}/approval"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(answer("req_1", "once").to_string()))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_spec_describes_the_answer_route() {
+    let fake = FakeHermes::start().await;
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_lazy("sqlite::memory:")
+        .unwrap();
+    let mut config = config(&fake.url);
+    config.docs_enabled = true;
+    let app = router(AppState::new(config, db));
+    let (status, spec) = get_json(&app, "/openapi.json").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let operation = &spec["paths"]["/sessions/{id}/approval"]["post"];
+    assert_eq!(operation["security"], json!([{ "bearer": [] }]));
+    for code in ["200", "400", "401", "404", "409", "422", "502"] {
+        assert!(operation["responses"][code].is_object(), "{code}");
+    }
+    assert!(spec["components"]["schemas"]["ApprovalAnswer"].is_object());
+    assert!(spec["components"]["schemas"]["ApprovalAnswered"].is_object());
+    let status_schema = &spec["components"]["schemas"]["StreamStatusResponse"];
+    assert!(status_schema["properties"]["pending_approval"].is_object());
 }
