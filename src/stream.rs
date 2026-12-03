@@ -10,7 +10,10 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     convert::Infallible,
     pin::pin,
-    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -29,6 +32,7 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
+    approvals::{self, PendingApproval},
     error::{AppError, ErrorBody},
     hermes::{HermesClient, HermesError},
     projects::validate_conversation_id,
@@ -137,6 +141,9 @@ pub struct StreamStatusResponse {
     /// UTC timestamp when the turn started, in ISO 8601 / RFC 3339 format.
     #[schema(example = "2026-11-28T09:00:00Z")]
     pub started_at: Option<String>,
+    /// The Approval the turn waits for, `null` when it waits for none. Lets a reopened
+    /// Conversation or a second Device show the card. Clients that ignore it are not affected.
+    pub pending_approval: Option<PendingApproval>,
 }
 
 /// Checks if an agent turn is currently streaming for this conversation.
@@ -160,17 +167,37 @@ async fn stream_status(
 ) -> Result<Json<StreamStatusResponse>, AppError> {
     validate_session_id(&session_id)?;
     if let Some(turn) = state.streams.get_turn(&session_id) {
+        let pending_approval = pending_approval_of(&state.hermes, &turn).await;
         Ok(Json(StreamStatusResponse {
             is_active: true,
             message_id: turn.message_id(),
             started_at: Some(turn.started_at().to_owned()),
+            pending_approval,
         }))
     } else {
         Ok(Json(StreamStatusResponse {
             is_active: false,
             message_id: None,
             started_at: None,
+            pending_approval: None,
         }))
+    }
+}
+
+/// The Approval `turn` waits for. Only a turn that relayed an `approval.request` asks Hermes, so
+/// that a turn that never waits costs no call. A Hermes that cannot answer shows no Approval: the
+/// status stays usable, and the card comes with the next one.
+async fn pending_approval_of(hermes: &HermesClient, turn: &Turn) -> Option<PendingApproval> {
+    if !turn.approval_requested() {
+        return None;
+    }
+    let run_id = turn.run_id()?;
+    match approvals::pending_approvals(hermes, &run_id).await {
+        Ok(pending) => pending.into_iter().next().map(|control| control.approval),
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the pending approval of the run");
+            None
+        }
     }
 }
 
@@ -319,6 +346,8 @@ struct OutcomeTracker {
     failed: bool,
     /// The agent called a tool that manages cron jobs (`scheduled_tasks::mentions_cron_tool`).
     used_cron_tool: bool,
+    /// Hermes asked for an Approval (`approval.request`).
+    approval_requested: bool,
 }
 
 impl OutcomeTracker {
@@ -334,6 +363,10 @@ impl OutcomeTracker {
                 {
                     self.used_cron_tool = true;
                 }
+                None
+            }
+            Some("approval.request") => {
+                self.approval_requested = true;
                 None
             }
             Some("done") if self.failed => Some(TurnOutcome::Failed),
@@ -375,27 +408,36 @@ async fn read_events_into(
             }
         };
         for event in framer.push(&chunk) {
-            if let Some(msg_id) = extract_message_id(&event) {
-                turn.set_message_id(msg_id);
-            }
-            let outcome = tracker.record(&event);
-            turn.push(event);
-            if let Some(outcome) = outcome {
+            if let Some(outcome) = relay_event(turn, tracker, event) {
                 return outcome;
             }
         }
     }
-    if let Some(event) = framer.finish() {
-        if let Some(msg_id) = extract_message_id(&event) {
-            turn.set_message_id(msg_id);
-        }
-        let outcome = tracker.record(&event);
-        turn.push(event);
-        if let Some(outcome) = outcome {
-            return outcome;
-        }
+    if let Some(event) = framer.finish()
+        && let Some(outcome) = relay_event(turn, tracker, event)
+    {
+        return outcome;
     }
     TurnOutcome::Incomplete
+}
+
+/// Learns what `event` says about the turn, then logs it for the clients. Returns the outcome
+/// once the event is `done`.
+fn relay_event(turn: &Turn, tracker: &mut OutcomeTracker, event: Bytes) -> Option<TurnOutcome> {
+    if let Some(msg_id) = extract_message_id(&event) {
+        turn.set_message_id(msg_id);
+    }
+    if turn.run_id().is_none()
+        && let Some(run_id) = extract_run_id(&event)
+    {
+        turn.set_run_id(run_id);
+    }
+    let outcome = tracker.record(&event);
+    if tracker.approval_requested {
+        turn.mark_approval_requested();
+    }
+    turn.push(event);
+    outcome
 }
 
 /// The `error` event the sidecar adds when the Hermes stream fails.
@@ -506,6 +548,12 @@ fn extract_message_id(event: &[u8]) -> Option<String> {
         return Some(id.to_owned());
     }
     None
+}
+
+/// The `run_id` an event of Hermes carries, if any.
+fn extract_run_id(event: &[u8]) -> Option<String> {
+    let data = event_data(event)?;
+    data.get("run_id")?.as_str().map(str::to_owned)
 }
 
 /// Prepends an `id: {id}\n` field to the event if not already present, skipping comment frames.
@@ -640,6 +688,10 @@ pub(crate) struct Turn {
     log: watch::Sender<Log>,
     started_at: String,
     message_id: RwLock<Option<String>>,
+    /// The `run_id` Hermes gives the turn in its events, kept to ask Hermes about the run.
+    run_id: RwLock<Option<String>>,
+    /// Hermes sent an `approval.request` in this turn.
+    approval_requested: AtomicBool,
 }
 
 #[derive(Default)]
@@ -656,6 +708,8 @@ impl Turn {
             log: watch::Sender::new(Log::default()),
             started_at: iso8601_now(),
             message_id: RwLock::new(None),
+            run_id: RwLock::new(None),
+            approval_requested: AtomicBool::new(false),
         }
     }
 
@@ -681,6 +735,30 @@ impl Turn {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn set_run_id(&self, id: String) {
+        let mut guard = self.run_id.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(id);
+        }
+    }
+
+    /// The Hermes run of this turn, once an event has named it.
+    pub(crate) fn run_id(&self) -> Option<String> {
+        self.run_id
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn mark_approval_requested(&self) {
+        self.approval_requested.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether Hermes asked for an Approval during this turn (it may be answered by now).
+    pub(crate) fn approval_requested(&self) -> bool {
+        self.approval_requested.load(Ordering::Relaxed)
     }
 
     pub fn started_at(&self) -> &str {
@@ -881,6 +959,37 @@ mod tests {
     fn outcome_of(events: &[&[u8]]) -> Option<TurnOutcome> {
         let mut tracker = OutcomeTracker::default();
         events.iter().find_map(|event| tracker.record(event))
+    }
+
+    #[test]
+    fn extracts_the_run_id_from_events() {
+        assert_eq!(
+            extract_run_id(b"event: run.started\ndata: {\"run_id\":\"run_1\"}\n\n"),
+            Some("run_1".to_owned())
+        );
+        assert_eq!(extract_run_id(b"event: run.started\ndata: {}\n\n"), None);
+        assert_eq!(extract_run_id(b": keepalive\n\n"), None);
+    }
+
+    #[test]
+    fn remembers_the_run_and_the_approval_request() {
+        let turn = Turn::new();
+        let mut tracker = OutcomeTracker::default();
+        relay_event(
+            &turn,
+            &mut tracker,
+            Bytes::from_static(b"event: run.started\ndata: {\"run_id\":\"run_1\"}\n\n"),
+        );
+        assert_eq!(turn.run_id().as_deref(), Some("run_1"));
+        assert!(!turn.approval_requested());
+        relay_event(
+            &turn,
+            &mut tracker,
+            Bytes::from_static(b"event: approval.request\ndata: {\"run_id\":\"run_2\"}\n\n"),
+        );
+        // The first run id stays.
+        assert_eq!(turn.run_id().as_deref(), Some("run_1"));
+        assert!(turn.approval_requested());
     }
 
     #[test]

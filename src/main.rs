@@ -3,6 +3,7 @@ use std::sync::Arc;
 use hermes_sidecar::{
     AppState, Config,
     apns::ApnsSender,
+    approvals,
     cron_watch::{self, CronWatch},
     db, router,
 };
@@ -72,6 +73,11 @@ async fn main() {
         );
         tokio::spawn(watch.run(cron_watch::POLL_INTERVAL));
     }
+    // Answering approvals needs the canonical mode of Hermes: say so early if it is not there.
+    let hermes = state.hermes.clone();
+    tokio::spawn(async move {
+        approvals::check_capabilities(&hermes).await;
+    });
     let app = router(state);
 
     let listener = match TcpListener::bind(bind_addr).await {

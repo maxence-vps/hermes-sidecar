@@ -136,11 +136,19 @@ When a client initiates an agent turn directly through Hermes `POST /api/session
 - Returns `404 session_not_found` if the session does not exist, `400 invalid_request` if the body is invalid, and `502 hermes_unavailable` if Hermes cannot be reached. Multiple turns in the same session are queued and relayed in order.
 
 `GET /sessions/{id}/stream/status` checks whether an agent turn is currently running for this conversation:
-- Returns `{"is_active": bool, "message_id": string | null, "started_at": string | null}`.
+- Returns `{"is_active": bool, "message_id": string | null, "started_at": string | null, "pending_approval": object | null}`. `pending_approval` is the Approval the turn waits for (see [Approvals](#approvals)), `null` when it waits for none; a client that ignores it is not affected.
 
 `GET /sessions/{id}/stream` allows a client to attach to an ongoing turn (e.g. on reconnection or from another device):
 - If active, returns `200 OK` (`text/event-stream`), replays buffered events in order (or events after `Last-Event-ID` if provided), and continues streaming live events until `done`.
 - If no stream is active, returns `404 stream_not_active`.
+
+### Approvals
+
+Hermes can park a relayed turn on a command that needs the user's consent: it sends an `approval.request` event (with its `request_id`, `command`, `description` and `choices`) and waits, 300 seconds by default. The sidecar keeps the `run_id` that every Hermes event carries, next to the `message_id` of the turn, and drops it with the turn.
+
+- While a turn waits (an `approval.request` was relayed in it), `GET /sessions/{id}/stream/status` reads `GET /v1/runs/{run_id}` on Hermes and returns the approval of its `pending_controls` as `pending_approval`: `{"request_id", "command", "description", "choices", "timeout_s"?, "edit"?}`. A reopened conversation or a second device shows the card from it. It is `null` once the run no longer waits or the turn ended. A turn that never asks for an approval costs no call, and a Hermes that cannot answer gives `null` rather than an error. The run id and its execution generation are never sent to clients.
+- `command` and `description` are redacted by Hermes and are free text (a shell command, a file path, the description of a consent prompt). The sidecar never logs them.
+- The sidecar needs the canonical approval mode of Hermes (`features.run_unknown_resolution` in `GET /v1/capabilities`). It reads that once at startup and logs a warning when it is not set or cannot be read; nothing is blocked.
 
 ## Push notifications
 
