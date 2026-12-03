@@ -119,6 +119,12 @@ async fn answer_approval(
         .request_any(Method::POST, &path, Some(&body))
         .await?;
     let status = approval_status(reply.status, reply.body.as_ref())?;
+    if status == ApprovalStatus::Resolved {
+        // Recorded before the lock is released, so that the watcher reads the Approval as
+        // allowed or denied, not as answered elsewhere.
+        turn.approvals()
+            .answered(&answer.request_id, &answer.choice);
+    }
     Ok(Json(ApprovalAnswered {
         request_id: answer.request_id,
         status,

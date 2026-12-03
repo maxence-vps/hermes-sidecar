@@ -133,7 +133,7 @@ When a client initiates an agent turn directly through Hermes `POST /api/session
 
 - Accepts `{"message": ...}` (same schema as Hermes).
 - Runs in a background task that reads Hermes's SSE stream to completion, even if the client disconnects mid-stream.
-- Buffers events of the ongoing turn in memory and streams them back to the caller as Server-Sent Events (`run.started`, `assistant.delta`, `tool.*`, `assistant.completed`, `run.*`, `done`).
+- Buffers events of the ongoing turn in memory and streams them back to the caller as Server-Sent Events (`run.started`, `assistant.delta`, `tool.*`, `assistant.completed`, `run.*`, `done`, and the sidecar's own `approval.resolved`, see [Approvals](#approvals)).
 - Returns `404 session_not_found` if the session does not exist, `400 invalid_request` if the body is invalid, and `502 hermes_unavailable` if Hermes cannot be reached. Multiple turns in the same session are queued and relayed in order.
 
 `GET /sessions/{id}/stream/status` checks whether an agent turn is currently running for this conversation:
@@ -160,6 +160,24 @@ Hermes can park a relayed turn on a command that needs the user's consent: it se
 - Errors: `404 stream_not_active` when no turn runs in the conversation; `409 approval_not_pending` when that `request_id` is not waiting any more (answered, timed out, or the turn moved on); `409 stale_generation`; `404 run_not_found`; `422 approval_rejected`; `502 hermes_unavailable` when Hermes is unreachable or fails.
 - Answers to one turn are handled one at a time. Two answers at once never reach Hermes twice for the same Approval: the second finds it gone and gets `409 approval_not_pending`.
 - The choice and the text of the request are never logged and never in an error body.
+
+#### The `approval.resolved` event
+
+Hermes sends nothing on the session stream when an Approval is resolved, whoever answered it (this sidecar, another device, the dashboard) and also when its wait runs out. The sidecar fills the gap: while a turn waits for an Approval, it reads `GET /v1/runs/{run_id}` every 2 seconds (a constant, not a setting; a turn that never asks costs no call), and when the run no longer shows the Approval it adds its own event to the turn's buffer, the same one that holds Hermes's events. A client attached live gets it at once, and an attach (`GET /sessions/{id}/stream`) replays it after its `approval.request`, with an `id` like any other event.
+
+```
+event: approval.resolved
+data: {"event": "approval.resolved", "run_id": "run_abc", "request_id": "7f3c2a9e1b4d", "resolution": "allowed", "choice": "once", "message_id": "msg_01UrVhedgopyjZZmYfBHSF4c"}
+```
+
+| `resolution` | When |
+|---|---|
+| `allowed` | The answer went through `POST /sessions/{id}/approval` with `once`, `session` or `always` (`choice` says which). |
+| `denied` | The answer went through the sidecar with `deny` (`choice` is `deny`). |
+| `expired` | Nobody answered and the wait Hermes announced (`timeout_s`) is over. |
+| `elsewhere` | The Approval is gone and the sidecar did not answer it: another device or the dashboard did. `choice` is absent: the run does not show whether it was allowed or denied. |
+
+`message_id` is `null` until Hermes has named the message. Each Approval is announced once, but clients should handle the event idempotently, as they do the whole replayed stream. A failed read of the run is retried at the next tick and never ends the turn. The watcher stops with the turn (`done`, an error, or 30 minutes without a byte from Hermes), so an Approval resolved within one tick of the end of the turn may get no event: the stream then ends with `done`. A sidecar restart leaves nothing behind, as Hermes interrupts the run when the relay's connection drops. See [ADR 0006](docs/adr/0006-approvals-resolved-by-the-sidecar.md).
 
 ## Push notifications
 

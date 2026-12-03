@@ -32,6 +32,7 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
+    approval_watch::{self, Approvals},
     approvals::{self, PendingApproval},
     error::{AppError, ErrorBody},
     hermes::{HermesClient, HermesError},
@@ -310,7 +311,15 @@ async fn run_turn(
     // The client may be gone already: the turn goes on anyway.
     let _ = ready.send(Ok(()));
     let mut tracker = OutcomeTracker::default();
-    let outcome = read_events_into(&handle.turn, response, &mut tracker).await;
+    let outcome = {
+        // Reads the run while the turn waits for an Approval; stops with the turn.
+        let _watcher = StopOnDrop(tokio::spawn(approval_watch::watch(
+            hermes.clone(),
+            Arc::clone(&handle.turn),
+            handle.relay.approval_poll_interval,
+        )));
+        read_events_into(&handle.turn, response, &mut tracker).await
+    };
     let session_id = handle.session_id.clone();
     drop(handle);
     tracing::debug!(%session_id, ?outcome, "turn finished");
@@ -326,6 +335,15 @@ async fn run_turn(
         let notification =
             Notification::reply(&session_id).with_content(title.as_deref(), reply.as_deref());
         push.notify(&notification).await;
+    }
+}
+
+/// Aborts the task when dropped: the task cannot outlive what it serves, also if that panics.
+struct StopOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -348,6 +366,8 @@ struct OutcomeTracker {
     used_cron_tool: bool,
     /// Hermes asked for an Approval (`approval.request`).
     approval_requested: bool,
+    /// The `request_id` and wait of an `approval.request` that `relay_event` has not taken yet.
+    new_approval: Option<(String, Option<f64>)>,
 }
 
 impl OutcomeTracker {
@@ -367,6 +387,10 @@ impl OutcomeTracker {
             }
             Some("approval.request") => {
                 self.approval_requested = true;
+                self.new_approval = event_data(event).and_then(|data| {
+                    let request_id = data.get("request_id")?.as_str()?.to_owned();
+                    Some((request_id, data.get("timeout_s").and_then(Value::as_f64)))
+                });
                 None
             }
             Some("done") if self.failed => Some(TurnOutcome::Failed),
@@ -435,6 +459,9 @@ fn relay_event(turn: &Turn, tracker: &mut OutcomeTracker, event: Bytes) -> Optio
     let outcome = tracker.record(&event);
     if tracker.approval_requested {
         turn.mark_approval_requested();
+    }
+    if let Some((request_id, timeout_s)) = tracker.new_approval.take() {
+        turn.approvals().opened(request_id, timeout_s);
     }
     turn.push(event);
     outcome
@@ -609,12 +636,31 @@ pub(crate) fn iso8601(secs: u64) -> String {
 
 /// Turns running in Hermes through the sidecar, by session id. A turn is removed as soon as it
 /// finishes: Hermes then has the whole exchange, so its events are not kept.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct StreamRelay {
     turns: Arc<RwLock<HashMap<String, Vec<Arc<Turn>>>>>,
+    /// How often a turn that waits for an Approval has its run read.
+    approval_poll_interval: Duration,
+}
+
+impl Default for StreamRelay {
+    fn default() -> Self {
+        Self {
+            turns: Arc::default(),
+            approval_poll_interval: approval_watch::POLL_INTERVAL,
+        }
+    }
 }
 
 impl StreamRelay {
+    /// The same relay, reading the run of a turn that waits for an Approval every `interval`
+    /// instead of every [`approval_watch::POLL_INTERVAL`]. For tests, which cannot wait seconds.
+    #[must_use]
+    pub fn with_approval_poll_interval(mut self, interval: Duration) -> Self {
+        self.approval_poll_interval = interval;
+        self
+    }
+
     /// True while a turn started through the sidecar runs in this session.
     pub fn is_running(&self, session_id: &str) -> bool {
         self.read()
@@ -694,6 +740,8 @@ pub(crate) struct Turn {
     approval_requested: AtomicBool,
     /// Held while an answer to an Approval is checked and sent to Hermes: answers go one at a time.
     answer_lock: tokio::sync::Mutex<()>,
+    /// The Approvals of the turn, watched until they are resolved.
+    approvals: Approvals,
 }
 
 #[derive(Default)]
@@ -713,10 +761,11 @@ impl Turn {
             run_id: RwLock::new(None),
             approval_requested: AtomicBool::new(false),
             answer_lock: tokio::sync::Mutex::new(()),
+            approvals: Approvals::default(),
         }
     }
 
-    fn push(&self, event: Bytes) {
+    pub(crate) fn push(&self, event: Bytes) {
         self.log.send_modify(|log| {
             let id = log.events.len() + 1;
             log.events.push(add_event_id(&event, id));
@@ -771,6 +820,10 @@ impl Turn {
     /// Taken while an answer to an Approval is checked and sent to Hermes.
     pub(crate) fn answer_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.answer_lock
+    }
+
+    pub(crate) fn approvals(&self) -> &Approvals {
+        &self.approvals
     }
 
     fn finish(&self) {

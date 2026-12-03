@@ -24,6 +24,7 @@ use hermes_sidecar::{
     approvals::{ApprovalSupport, check_capabilities},
     hermes::HermesClient,
     router,
+    stream::StreamRelay,
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -48,7 +49,11 @@ fn app_for(fake: &FakeHermes) -> Router {
     let db = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_lazy("sqlite::memory:")
         .unwrap();
-    router(AppState::new(config(&fake.url), db))
+    // A short poll, so that the tests do not wait seconds for the watcher.
+    let streams = StreamRelay::default().with_approval_poll_interval(Duration::from_millis(20));
+    let mut state = AppState::new(config(&fake.url), db);
+    state.streams = streams;
+    router(state)
 }
 
 /// What the fake Hermes holds, and what it was asked.
@@ -206,11 +211,17 @@ async fn capabilities(State(state): State<Arc<FakeState>>) -> Json<Value> {
 }
 
 fn approval_request_event(request_id: &str) -> String {
+    approval_request_event_waiting(request_id, 300.0)
+}
+
+/// The `approval.request` Hermes sends on the session stream, giving `timeout_s` to answer.
+fn approval_request_event_waiting(request_id: &str, timeout_s: f64) -> String {
     format!(
         "event: approval.request\ndata: {{\"event\":\"approval.request\",\"run_id\":\"{RUN}\",\
+         \"message_id\":\"msg_1\",\
          \"request_id\":\"{request_id}\",\"command\":\"rm -rf secret-dir\",\
          \"description\":\"recursive delete\",\"choices\":[\"once\",\"session\",\"always\",\"deny\"],\
-         \"execution_generation\":7,\"timeout_s\":300}}\n\n"
+         \"execution_generation\":7,\"timeout_s\":{timeout_s}}}\n\n"
     )
 }
 
@@ -669,4 +680,288 @@ async fn the_spec_describes_the_answer_route() {
     assert!(spec["components"]["schemas"]["ApprovalAnswered"].is_object());
     let status_schema = &spec["components"]["schemas"]["StreamStatusResponse"];
     assert!(status_schema["properties"]["pending_approval"].is_object());
+}
+
+/// Attaches to the active turn of `session`: its events so far, then the live ones.
+async fn attach(app: &Router, session: &str) -> Body {
+    let request = Request::get(format!("/sessions/{session}/stream"))
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body()
+}
+
+/// Reads `body` until the text received so far contains `needle`. Fails after five seconds.
+async fn read_until(body: &mut Body, needle: &str) -> String {
+    let mut text = String::new();
+    let read = async {
+        while !text.contains(needle) {
+            let frame = body.frame().await.expect("the stream ended").unwrap();
+            if let Ok(data) = frame.into_data() {
+                text.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap_or_else(|_| panic!("{needle:?} never came, got: {text}"));
+    text
+}
+
+/// The data of every `approval.resolved` event in `text`.
+fn resolved_events(text: &str) -> Vec<Value> {
+    text.split("\n\n")
+        .filter(|event| event.contains("event: approval.resolved"))
+        .map(|event| {
+            let data = event
+                .lines()
+                .find_map(|l| l.strip_prefix("data: "))
+                .unwrap();
+            serde_json::from_str(data).unwrap()
+        })
+        .collect()
+}
+
+/// The one `approval.resolved` the stream carries, once `read_until` has seen it.
+async fn the_resolution(body: &mut Body) -> Value {
+    let text = read_until(body, "event: approval.resolved").await;
+    // The frame may end after the event name: read to its end.
+    let text = if text.ends_with("\n\n") {
+        text
+    } else {
+        text + &read_until(body, "\n\n").await
+    };
+    let mut events = resolved_events(&text);
+    assert_eq!(events.len(), 1, "{text}");
+    events.remove(0)
+}
+
+#[tokio::test]
+async fn an_answer_through_the_sidecar_is_announced_as_allowed() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    fake.state.resolve_on_post.store(true, Ordering::SeqCst);
+    let mut events = attach(&app, SESSION).await;
+
+    let (status, _) = post_answer(&app, SESSION, answer("req_1", "session")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let text = read_until(&mut events, "approval.resolved").await;
+    // The request comes first, then its resolution.
+    assert!(text.find("approval.request").unwrap() < text.find("approval.resolved").unwrap());
+    let resolved = the_resolution(&mut attach(&app, SESSION).await).await;
+    assert_eq!(resolved["event"], "approval.resolved");
+    assert_eq!(resolved["request_id"], "req_1");
+    assert_eq!(resolved["resolution"], "allowed");
+    assert_eq!(resolved["choice"], "session");
+    assert_eq!(resolved["run_id"], RUN);
+    assert_eq!(resolved["message_id"], "msg_1");
+    fake.finish();
+}
+
+#[tokio::test]
+async fn a_deny_through_the_sidecar_is_announced_as_denied() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    fake.state.resolve_on_post.store(true, Ordering::SeqCst);
+
+    let (status, _) = post_answer(&app, SESSION, answer("req_1", "deny")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let resolved = the_resolution(&mut attach(&app, SESSION).await).await;
+    assert_eq!(resolved["resolution"], "denied");
+    assert_eq!(resolved["choice"], "deny");
+    fake.finish();
+}
+
+#[tokio::test]
+async fn an_approval_nobody_answered_in_time_is_announced_as_expired() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = start_turn(&app, SESSION).await;
+    fake.set_pending(&["req_1"]);
+    fake.send(&approval_request_event_waiting("req_1", 0.1));
+    status_where(&app, SESSION, |s| !s["pending_approval"].is_null()).await;
+
+    // Hermes refuses the command when its wait is over: the run stops showing the Approval.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    fake.set_pending(&[]);
+
+    let resolved = the_resolution(&mut attach(&app, SESSION).await).await;
+    assert_eq!(resolved["resolution"], "expired");
+    assert!(resolved.get("choice").is_none());
+    fake.finish();
+}
+
+#[tokio::test]
+async fn an_approval_answered_elsewhere_is_announced_as_elsewhere() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+
+    // Another Device or the dashboard answered: Hermes shows nothing pending, long before the
+    // wait of 300 seconds is over.
+    fake.set_pending(&[]);
+
+    let resolved = the_resolution(&mut attach(&app, SESSION).await).await;
+    assert_eq!(resolved["request_id"], "req_1");
+    assert_eq!(resolved["resolution"], "elsewhere");
+    assert!(resolved.get("choice").is_none());
+    fake.finish();
+}
+
+#[tokio::test]
+async fn an_answer_that_lost_the_race_is_announced_as_elsewhere() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    fake.state.resolve_on_post.store(true, Ordering::SeqCst);
+    fake.set_approval_answer(
+        200,
+        json!({"run_id": RUN, "status": "already_resolved", "prompt_id": "req_1"}),
+    );
+
+    let (status, body) = post_answer(&app, SESSION, answer("req_1", "once")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "already_resolved");
+
+    // Someone else's answer won, so the choice of this one means nothing.
+    let resolved = the_resolution(&mut attach(&app, SESSION).await).await;
+    assert_eq!(resolved["resolution"], "elsewhere");
+    assert!(resolved.get("choice").is_none());
+    fake.finish();
+}
+
+#[tokio::test]
+async fn an_attach_replays_the_request_then_its_resolution() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    fake.set_pending(&[]);
+    // The first attach waits for the resolution; a later one, from a second Device, finds both
+    // events already in the buffer.
+    read_until(&mut attach(&app, SESSION).await, "approval.resolved").await;
+
+    let mut late = attach(&app, SESSION).await;
+    let text = read_until(&mut late, "approval.resolved").await;
+    let request = text.find("event: approval.request").unwrap();
+    let resolved = text.find("event: approval.resolved").unwrap();
+    assert!(request < resolved, "{text}");
+    // Both carry the ids that let a client resume.
+    assert!(text[request.saturating_sub(12)..request].contains("id: "));
+    assert!(text[resolved.saturating_sub(12)..resolved].contains("id: "));
+
+    // The status says the same: nothing pending any more.
+    assert!(stream_status(&app, SESSION).await["pending_approval"].is_null());
+    fake.finish();
+}
+
+/// Everything the stream carries until it ends (the turn is over).
+async fn read_all(body: &mut Body) -> String {
+    let mut text = String::new();
+    let read = async {
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                text.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap_or_else(|_| panic!("the stream never ended, got: {text}"));
+    text
+}
+
+#[tokio::test]
+async fn each_approval_is_announced_once() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = start_turn(&app, SESSION).await;
+    let mut events = attach(&app, SESSION).await;
+    fake.set_pending(&["req_1", "req_2"]);
+    // A request Hermes repeats is the same Approval.
+    for id in ["req_1", "req_1", "req_2"] {
+        fake.send(&approval_request_event(id));
+    }
+    status_where(&app, SESSION, |s| !s["pending_approval"].is_null()).await;
+
+    fake.set_pending(&["req_2"]);
+    let mut text = read_until(&mut events, "approval.resolved").await;
+    fake.set_pending(&[]);
+    // Let more polls go by: nothing is announced twice.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    fake.finish();
+
+    text += &read_all(&mut events).await;
+    let mut ids: Vec<String> = resolved_events(&text)
+        .iter()
+        .map(|event| event["request_id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["req_1", "req_2"]);
+}
+
+#[tokio::test]
+async fn the_watcher_stops_with_the_turn() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    // The watcher is reading the run while the Approval waits.
+    for _ in 0..100 {
+        if fake.state.run_gets.load(Ordering::SeqCst) > 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The turn ends with the Approval still shown by Hermes.
+    fake.finish();
+    status_where(&app, SESSION, |s| s["is_active"] == false).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reads = fake.state.run_gets.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fake.state.run_gets.load(Ordering::SeqCst), reads);
+}
+
+#[tokio::test]
+async fn a_failed_poll_is_retried_and_does_not_end_the_turn() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    let mut events = attach(&app, SESSION).await;
+
+    // Hermes fails to answer for a while.
+    fake.set_run_answer(500, json!({}));
+    let reads = fake.state.run_gets.load(Ordering::SeqCst);
+    for _ in 0..100 {
+        if fake.state.run_gets.load(Ordering::SeqCst) >= reads + 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(fake.state.run_gets.load(Ordering::SeqCst) >= reads + 3);
+    assert_eq!(stream_status(&app, SESSION).await["is_active"], true);
+
+    // It recovers and shows the Approval gone: the watcher announces it.
+    fake.set_pending(&[]);
+    let text = read_until(&mut events, "approval.resolved").await;
+    assert!(!text.contains("event: error"), "{text}");
+    assert_eq!(stream_status(&app, SESSION).await["is_active"], true);
+    fake.finish();
+}
+
+#[tokio::test]
+async fn nothing_is_read_for_a_turn_that_never_waits() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = start_turn(&app, SESSION).await;
+    fake.send("event: assistant.delta\ndata: {\"delta\":\"Hi\"}\n\n");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    fake.finish();
+    status_where(&app, SESSION, |s| s["is_active"] == false).await;
+    assert_eq!(fake.state.run_gets.load(Ordering::SeqCst), 0);
 }
