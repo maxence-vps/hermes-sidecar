@@ -692,6 +692,8 @@ pub(crate) struct Turn {
     run_id: RwLock<Option<String>>,
     /// Hermes sent an `approval.request` in this turn.
     approval_requested: AtomicBool,
+    /// Held while an answer to an Approval is checked and sent to Hermes: answers go one at a time.
+    answer_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -710,6 +712,7 @@ impl Turn {
             message_id: RwLock::new(None),
             run_id: RwLock::new(None),
             approval_requested: AtomicBool::new(false),
+            answer_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -763,6 +766,11 @@ impl Turn {
 
     pub fn started_at(&self) -> &str {
         &self.started_at
+    }
+
+    /// Taken while an answer to an Approval is checked and sent to Hermes.
+    pub(crate) fn answer_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.answer_lock
     }
 
     fn finish(&self) {

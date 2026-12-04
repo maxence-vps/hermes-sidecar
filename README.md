@@ -50,6 +50,7 @@ Every setting comes from the environment, and nothing specific to an installatio
 | `POST` | `/sessions/{id}/chat/stream` | yes | Relays an agent turn from Hermes. Decoupled from the client. See [Chat streams](#chat-streams). |
 | `GET` | `/sessions/{id}/stream/status` | yes | Active stream status for a conversation. See [Chat streams](#chat-streams). |
 | `GET` | `/sessions/{id}/stream` | yes | Attaches to an ongoing stream, replaying buffered events. See [Chat streams](#chat-streams). |
+| `POST` | `/sessions/{id}/approval` | yes | Answers the Approval a turn waits for, from `{"request_id", "choice"}`. See [Approvals](#approvals). |
 | `GET` | `/projects` | yes | Every project, sorted by name ignoring case. See [Projects](#projects). |
 | `POST` | `/projects` | yes | Creates a project from `{"name"}`. `201`. |
 | `GET` | `/projects/{id}` | yes | One project. |
@@ -149,6 +150,16 @@ Hermes can park a relayed turn on a command that needs the user's consent: it se
 - While a turn waits (an `approval.request` was relayed in it), `GET /sessions/{id}/stream/status` reads `GET /v1/runs/{run_id}` on Hermes and returns the approval of its `pending_controls` as `pending_approval`: `{"request_id", "command", "description", "choices", "timeout_s"?, "edit"?}`. A reopened conversation or a second device shows the card from it. It is `null` once the run no longer waits or the turn ended. A turn that never asks for an approval costs no call, and a Hermes that cannot answer gives `null` rather than an error. The run id and its execution generation are never sent to clients.
 - `command` and `description` are redacted by Hermes and are free text (a shell command, a file path, the description of a consent prompt). The sidecar never logs them.
 - The sidecar needs the canonical approval mode of Hermes (`features.run_unknown_resolution` in `GET /v1/capabilities`). It reads that once at startup and logs a warning when it is not set or cannot be read; nothing is blocked.
+
+`POST /sessions/{id}/approval` answers the Approval of the active turn. The body is `{"request_id": string, "choice": string}`, with `choice` one of `once`, `session`, `always` and `deny`:
+
+- The sidecar finds the run of the turn, reads the `execution_generation` of that `request_id` from `GET /v1/runs/{run_id}`, and calls Hermes `POST /v1/runs/{run_id}/approval` with `{request_id, execution_generation, choice}`. Clients never see `/v1/*`, the run id or the generation.
+- The choice is forwarded without checking it against the `choices` of the Approval. Hermes refuses one it does not offer, and the refusal comes back as `422 approval_rejected` (the message holds Hermes's reason code, never the choice).
+- `always` is saved by Hermes in its command allowlist and has no undo through the API: the app should confirm before sending it. `session` lasts for the session, in memory.
+- Success is `200` with `{"request_id", "status": "resolved" | "already_resolved"}`; `already_resolved` means another answer won, and nothing changed.
+- Errors: `404 stream_not_active` when no turn runs in the conversation; `409 approval_not_pending` when that `request_id` is not waiting any more (answered, timed out, or the turn moved on); `409 stale_generation`; `404 run_not_found`; `422 approval_rejected`; `502 hermes_unavailable` when Hermes is unreachable or fails.
+- Answers to one turn are handled one at a time. Two answers at once never reach Hermes twice for the same Approval: the second finds it gone and gets `409 approval_not_pending`.
+- The choice and the text of the request are never logged and never in an error body.
 
 ## Push notifications
 

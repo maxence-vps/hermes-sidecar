@@ -63,6 +63,15 @@ pub enum AppError {
     RelayFailed,
     #[error("push notifications are not configured (the APNS_* variables are unset)")]
     PushNotConfigured,
+    #[error("this approval is not pending: it was answered, it expired, or the turn moved on")]
+    ApprovalNotPending,
+    #[error("the approval belongs to an earlier execution of the run")]
+    StaleGeneration,
+    #[error("Hermes has no run with this id")]
+    RunNotFound,
+    /// Hermes's refusal of an answer, with its reason code (never the answer itself).
+    #[error("Hermes refused the answer: {0}")]
+    ApprovalRejected(String),
     #[error("the device token must be 16 to 400 hex characters")]
     InvalidDeviceToken,
     #[error("no recurring scheduled task with this id")]
@@ -129,6 +138,12 @@ impl IntoResponse for AppError {
             AppError::StreamNotActive => (StatusCode::NOT_FOUND, "stream_not_active"),
             AppError::RelayFailed => (StatusCode::INTERNAL_SERVER_ERROR, "relay_failed"),
             AppError::PushNotConfigured => (StatusCode::SERVICE_UNAVAILABLE, "push_not_configured"),
+            AppError::ApprovalNotPending => (StatusCode::CONFLICT, "approval_not_pending"),
+            AppError::StaleGeneration => (StatusCode::CONFLICT, "stale_generation"),
+            AppError::RunNotFound => (StatusCode::NOT_FOUND, "run_not_found"),
+            AppError::ApprovalRejected(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "approval_rejected")
+            }
             AppError::InvalidDeviceToken => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_device_token")
             }
