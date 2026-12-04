@@ -75,6 +75,10 @@ struct FakeState {
     resolve_on_post: AtomicBool,
     /// The answer of `GET /v1/capabilities`.
     capabilities: Mutex<Value>,
+    /// The answer of `POST /v1/runs/{id}/stop`.
+    stop_answer: Mutex<(u16, Value)>,
+    /// The `POST /v1/runs/{id}/stop` calls.
+    stop_posts: AtomicUsize,
 }
 
 struct FakeHermes {
@@ -91,7 +95,9 @@ impl FakeHermes {
             json!({"run_id": RUN, "status": "resolved", "prompt_id": "req_1"}),
         );
         *state.capabilities.lock().unwrap() = json!({"features": {"run_unknown_resolution": true}});
+        *state.stop_answer.lock().unwrap() = (200, json!({"run_id": RUN, "status": "stopping"}));
         let fake = Router::new()
+            .route("/v1/runs/{run_id}/stop", post(post_stop))
             .route("/api/sessions/{id}/chat/stream", post(chat_stream))
             .route("/v1/runs/{run_id}", get(get_run))
             .route("/v1/runs/{run_id}/approval", post(post_approval))
@@ -208,6 +214,28 @@ async fn post_approval(
 
 async fn capabilities(State(state): State<Arc<FakeState>>) -> Json<Value> {
     Json(state.capabilities.lock().unwrap().clone())
+}
+
+/// Like Hermes, a stop ends the turn: the run stops waiting and the stream finishes.
+async fn post_stop(
+    State(state): State<Arc<FakeState>>,
+    Path(run_id): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    state.stop_posts.fetch_add(1, Ordering::SeqCst);
+    let (status, body) = state.stop_answer.lock().unwrap().clone();
+    if run_id != RUN {
+        return (StatusCode::NOT_FOUND, Json(json!({})));
+    }
+    if status == 200 {
+        *state.run.lock().unwrap() = (200, run_body(&[]));
+        let events = state.events.lock().unwrap().take();
+        if let Some(events) = events {
+            let _ = events.send("event: done\ndata: {}\n\n".to_owned());
+            // The relay reads `done` before the sidecar gets this answer.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    (StatusCode::from_u16(status).unwrap(), Json(body))
 }
 
 fn approval_request_event(request_id: &str) -> String {
@@ -964,4 +992,197 @@ async fn nothing_is_read_for_a_turn_that_never_waits() {
     fake.finish();
     status_where(&app, SESSION, |s| s["is_active"] == false).await;
     assert_eq!(fake.state.run_gets.load(Ordering::SeqCst), 0);
+}
+
+async fn stop_request(app: &Router, session: &str) -> (StatusCode, Value) {
+    let request = Request::post(format!("/sessions/{session}/stop"))
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn stopping_a_turn_that_waits_interrupts_its_approval() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    let mut events = attach(&app, SESSION).await;
+
+    let (status, body) = stop_request(&app, SESSION).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"status": "stopping"}));
+    assert_eq!(fake.state.stop_posts.load(Ordering::SeqCst), 1);
+
+    // The stream ends, and the resolution is in it before `done`.
+    let text = read_all(&mut events).await;
+    let resolved = resolved_events(&text);
+    assert_eq!(resolved.len(), 1, "{text}");
+    assert_eq!(resolved[0]["request_id"], "req_1");
+    assert_eq!(resolved[0]["resolution"], "interrupted");
+    assert_eq!(resolved[0]["run_id"], RUN);
+    assert_eq!(resolved[0]["message_id"], "msg_1");
+    assert!(resolved[0].get("choice").is_none());
+    assert!(text.find("approval.resolved").unwrap() < text.find("event: done").unwrap());
+    status_where(&app, SESSION, |s| s["is_active"] == false).await;
+}
+
+#[tokio::test]
+async fn the_watcher_does_not_say_expired_or_elsewhere_after_a_stop() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = start_turn(&app, SESSION).await;
+    fake.set_pending(&["req_1"]);
+    // An already elapsed wait: without the stop the watcher would say `expired`.
+    fake.send(&approval_request_event_waiting("req_1", 0.0));
+    status_where(&app, SESSION, |s| !s["pending_approval"].is_null()).await;
+    let mut events = attach(&app, SESSION).await;
+
+    let (status, _) = stop_request(&app, SESSION).await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let text = read_all(&mut events).await;
+    let resolutions: Vec<_> = resolved_events(&text)
+        .iter()
+        .map(|event| event["resolution"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(resolutions, ["interrupted"], "{text}");
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_before_hermes_answers_the_stop_still_interrupts() {
+    // Hermes ends the stream while it answers the stop: `done` can come first.
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    let mut events = attach(&app, SESSION).await;
+    let (status, _) = stop_request(&app, SESSION).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = read_all(&mut events).await;
+    assert_eq!(resolved_events(&text).len(), 1, "{text}");
+    assert!(text.find("approval.resolved").unwrap() < text.find("event: done").unwrap());
+}
+
+#[tokio::test]
+async fn stopping_a_turn_without_approval_just_stops_it() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = start_turn(&app, SESSION).await;
+    let mut events = attach(&app, SESSION).await;
+    let (status, body) = stop_request(&app, SESSION).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "stopping");
+    let text = read_all(&mut events).await;
+    assert!(resolved_events(&text).is_empty());
+    assert_eq!(fake.state.run_gets.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn without_an_active_turn_there_is_nothing_to_stop() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let (status, body) = stop_request(&app, SESSION).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code_of(&body), "stream_not_active");
+
+    // Nor after the turn ended.
+    let _turn = start_turn(&app, SESSION).await;
+    fake.finish();
+    status_where(&app, SESSION, |s| s["is_active"] == false).await;
+    let (status, body) = stop_request(&app, SESSION).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code_of(&body), "stream_not_active");
+    assert_eq!(fake.state.stop_posts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_run_hermes_does_not_know_is_not_found() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    *fake.state.stop_answer.lock().unwrap() = (
+        404,
+        json!({"error": {"code": "run_not_found", "message": "Run not found"}}),
+    );
+    let (status, body) = stop_request(&app, SESSION).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code_of(&body), "run_not_found");
+    // The turn goes on, and its Approval is not announced as interrupted.
+    assert_eq!(stream_status(&app, SESSION).await["is_active"], true);
+    assert!(!stream_status(&app, SESSION).await["pending_approval"].is_null());
+    fake.finish();
+}
+
+#[tokio::test]
+async fn a_run_that_is_not_active_in_hermes_is_not_an_active_stream() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = start_turn(&app, SESSION).await;
+    *fake.state.stop_answer.lock().unwrap() = (
+        409,
+        json!({"error": {"code": "run_not_active", "message": "not active"}}),
+    );
+    let (status, body) = stop_request(&app, SESSION).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code_of(&body), "stream_not_active");
+    fake.finish();
+}
+
+#[tokio::test]
+async fn hermes_down_on_a_stop_is_hermes_unavailable_and_the_turn_goes_on() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let _turn = parked_turn(&fake, &app).await;
+    *fake.state.stop_answer.lock().unwrap() = (503, json!({}));
+    let (status, body) = stop_request(&app, SESSION).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(code_of(&body), "hermes_unavailable");
+
+    // The turn was not stopped: when it ends later, nothing says it was interrupted.
+    let mut events = attach(&app, SESSION).await;
+    fake.finish();
+    let text = read_all(&mut events).await;
+    assert!(!text.contains("interrupted"), "{text}");
+}
+
+#[tokio::test]
+async fn the_stop_route_validates_the_session_id() {
+    let fake = FakeHermes::start().await;
+    let app = app_for(&fake);
+    let (status, body) = stop_request(&app, "a%2Fb").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code_of(&body), "invalid_conversation_id");
+
+    let request = Request::post(format!("/sessions/{SESSION}/stop"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_spec_describes_the_stop_route() {
+    let fake = FakeHermes::start().await;
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_lazy("sqlite::memory:")
+        .unwrap();
+    let mut config = config(&fake.url);
+    config.docs_enabled = true;
+    let app = router(AppState::new(config, db));
+    let (status, spec) = get_json(&app, "/openapi.json").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let operation = &spec["paths"]["/sessions/{id}/stop"]["post"];
+    assert_eq!(operation["security"], json!([{ "bearer": [] }]));
+    for code in ["200", "401", "404", "422", "502"] {
+        assert!(operation["responses"][code].is_object(), "{code}");
+    }
+    assert!(spec["components"]["schemas"]["StopAccepted"].is_object());
 }
