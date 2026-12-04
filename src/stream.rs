@@ -463,6 +463,11 @@ fn relay_event(turn: &Turn, tracker: &mut OutcomeTracker, event: Bytes) -> Optio
     if let Some((request_id, timeout_s)) = tracker.new_approval.take() {
         turn.approvals().opened(request_id, timeout_s);
     }
+    if outcome.is_some() && turn.approvals().is_stopping() {
+        // The stop is being answered while the turn already ends: the resolutions come before
+        // `done`, which closes the stream.
+        turn.announce_interrupted();
+    }
     turn.push(event);
     outcome
 }
@@ -824,6 +829,20 @@ impl Turn {
 
     pub(crate) fn approvals(&self) -> &Approvals {
         &self.approvals
+    }
+
+    /// Writes `approval.resolved` with `interrupted` for every Approval still open. Each one is
+    /// announced once: the open ones are taken out.
+    pub(crate) fn announce_interrupted(&self) {
+        let Some(run_id) = self.run_id() else { return };
+        for request_id in self.approvals.interrupted() {
+            self.push(crate::approval_watch::resolved_event(
+                &request_id,
+                &crate::approval_watch::Resolution::Interrupted,
+                &run_id,
+                self.message_id().as_deref(),
+            ));
+        }
     }
 
     fn finish(&self) {

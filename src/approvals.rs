@@ -24,7 +24,9 @@ const TAG: &str = "streams";
 
 /// The approval routes, to merge into the protected router.
 pub fn router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().routes(routes!(answer_approval))
+    OpenApiRouter::new()
+        .routes(routes!(answer_approval))
+        .routes(routes!(stop_turn))
 }
 
 /// Body of `POST /sessions/{id}/approval`. Not `Debug`: the choice stays out of logs.
@@ -129,6 +131,80 @@ async fn answer_approval(
         request_id: answer.request_id,
         status,
     }))
+}
+
+/// Answer of `POST /sessions/{id}/stop`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StopAccepted {
+    /// Always `stopping`: Hermes interrupts the turn, which then ends on its own stream.
+    #[schema(example = "stopping")]
+    pub status: &'static str,
+}
+
+/// Interrupts the active turn of this conversation.
+///
+/// The sidecar finds the run of the turn and calls Hermes `POST /v1/runs/{run_id}/stop`. The turn
+/// ends on its own stream, as when it finishes. Each Approval the turn still waits for gets an
+/// `approval.resolved` event with the resolution `interrupted` (not `expired` or `elsewhere`)
+/// before the route answers. A turn that Hermes has not named a run for yet cannot be stopped:
+/// `404 run_not_found`.
+#[utoipa::path(
+    post,
+    path = "/sessions/{id}/stop",
+    tag = TAG,
+    security(("bearer" = [])),
+    params(
+        ("id" = String, Path, description = "Hermes session id", example = "20260412_101500_ab12cd"),
+    ),
+    responses(
+        (status = OK, description = "Hermes is stopping the turn", body = StopAccepted),
+        (status = UNAUTHORIZED, description = "Missing or invalid API key", body = ErrorBody),
+        (status = NOT_FOUND, description = "No turn is running in this conversation, or Hermes says its run is not active (`stream_not_active`), or Hermes has no such run (`run_not_found`)", body = ErrorBody),
+        (status = UNPROCESSABLE_ENTITY, description = "Invalid session id (`invalid_conversation_id`)", body = ErrorBody),
+        (status = BAD_GATEWAY, description = "Hermes is unreachable or failed (`hermes_unavailable`)", body = ErrorBody),
+    )
+)]
+async fn stop_turn(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Result<Json<StopAccepted>, AppError> {
+    validate_session_id(&session_id)?;
+    let turn = state
+        .streams
+        .get_turn(&session_id)
+        .ok_or(AppError::StreamNotActive)?;
+    let run_id = turn.run_id().ok_or(AppError::RunNotFound)?;
+    // Not while an answer is being sent: it is recorded first, then the rest is interrupted.
+    let _answers_settled = turn.answer_lock().lock().await;
+    let path = format!("/v1/runs/{}/stop", encode_path_segment(&run_id));
+    // Set before the call: Hermes ends the turn as it stops, so `done` can reach the relay
+    // before this call returns, and the relay then announces the interruption itself.
+    turn.approvals().begin_stop();
+    let reply = state.hermes.request_any(Method::POST, &path, None).await;
+    if let Err(error) = reply
+        .map_err(AppError::from)
+        .and_then(|r| stop_outcome(r.status))
+    {
+        turn.approvals().cancel_stop();
+        return Err(error);
+    }
+    // The watcher cannot do it: it waits for the lock above, and the turn may end before it
+    // reads again. Taking the open Approvals out also keeps it from reporting them as expired
+    // or elsewhere.
+    turn.announce_interrupted();
+    Ok(Json(StopAccepted { status: "stopping" }))
+}
+
+/// What the answer of Hermes to `POST /v1/runs/{run_id}/stop` means. Hermes answers 200 with
+/// `{run_id, status: "stopping"}`, or with the final status of a run that already ended.
+fn stop_outcome(status: u16) -> Result<(), AppError> {
+    match status {
+        200..300 => Ok(()),
+        404 => Err(AppError::RunNotFound),
+        // The run is not live in the gateway process any more: its turn is over.
+        409 => Err(AppError::StreamNotActive),
+        status => Err(HermesError::Status(status).into()),
+    }
 }
 
 /// A failed read of the run: Hermes says it has no such run, or it failed.

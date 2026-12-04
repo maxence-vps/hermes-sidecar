@@ -9,7 +9,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -34,6 +37,8 @@ pub(crate) enum Resolution {
     Expired,
     /// No answer went through this sidecar: another Device or the dashboard answered it.
     Elsewhere,
+    /// The turn was stopped through `POST /sessions/{id}/stop`.
+    Interrupted,
 }
 
 impl Resolution {
@@ -43,6 +48,7 @@ impl Resolution {
             Self::Denied => "denied",
             Self::Expired => "expired",
             Self::Elsewhere => "elsewhere",
+            Self::Interrupted => "interrupted",
         }
     }
 }
@@ -69,6 +75,8 @@ pub(crate) struct Approvals {
     inner: Mutex<Inner>,
     /// Wakes the watcher when an Approval opens.
     opened: Notify,
+    /// A stop was sent to Hermes through the sidecar and is not known to have failed.
+    stopping: AtomicBool,
 }
 
 impl Approvals {
@@ -130,6 +138,27 @@ impl Approvals {
             .collect()
     }
 
+    /// A stop is about to be sent to Hermes: if the turn ends before it is answered, its open
+    /// Approvals are still interrupted (see `Turn::announce_interrupted`).
+    pub(crate) fn begin_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// Hermes refused or did not get the stop: the turn goes on.
+    pub(crate) fn cancel_stop(&self) {
+        self.stopping.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// The turn was stopped: closes every open Approval, so that the watcher never reports them
+    /// as `expired` or `elsewhere`. Returns their request ids.
+    pub(crate) fn interrupted(&self) -> Vec<String> {
+        self.inner().open.drain().map(|(id, _)| id).collect()
+    }
+
     /// Closes the Approval `request_id`, which the run no longer shows, and says how it ended.
     fn resolve(&self, request_id: &str, margin: Duration) -> Option<Resolution> {
         let mut inner = self.inner();
@@ -152,7 +181,7 @@ impl Approvals {
 
 /// The `approval.resolved` event, framed as the Hermes events are. `choice` is there when it is
 /// known, that is for an answer that went through the sidecar.
-fn resolved_event(
+pub(crate) fn resolved_event(
     request_id: &str,
     resolution: &Resolution,
     run_id: &str,
@@ -168,7 +197,7 @@ fn resolved_event(
     match resolution {
         Resolution::Allowed(choice) => data["choice"] = Value::from(choice.as_str()),
         Resolution::Denied => data["choice"] = Value::from("deny"),
-        Resolution::Expired | Resolution::Elsewhere => {}
+        Resolution::Expired | Resolution::Elsewhere | Resolution::Interrupted => {}
     }
     Bytes::from(format!("event: approval.resolved\ndata: {data}\n\n"))
 }
@@ -249,6 +278,23 @@ mod tests {
         approvals.opened("b".to_owned(), None);
         assert_eq!(approvals.resolve("a", MARGIN), Some(Resolution::Expired));
         assert_eq!(approvals.resolve("b", MARGIN), Some(Resolution::Elsewhere));
+    }
+
+    #[test]
+    fn a_stop_interrupts_every_open_approval() {
+        let approvals = Approvals::default();
+        approvals.opened("a".to_owned(), Some(0.0));
+        approvals.opened("b".to_owned(), None);
+        let mut ids = approvals.interrupted();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
+        // Nothing is left for the watcher to report as expired or elsewhere.
+        assert_eq!(approvals.resolve("a", MARGIN), None);
+        assert!(approvals.interrupted().is_empty());
+        let event = resolved_event("a", &Resolution::Interrupted, "run_1", None);
+        let text = std::str::from_utf8(&event).unwrap();
+        assert!(text.contains("\"resolution\":\"interrupted\""));
+        assert!(!text.contains("choice"));
     }
 
     #[test]
